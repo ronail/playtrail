@@ -92,7 +92,9 @@ response carries the key, so it is sent with `Cache-Control: no-store`. Returns:
 The Worker requires all of:
 
 - `alg` `RS256`, and a signature that verifies against the key `kid` names in
-  `https://www.googleapis.com/oauth2/v3/certs` (cached per `Cache-Control`)
+  `https://www.googleapis.com/oauth2/v3/certs` (cached per `Cache-Control`; an
+  unknown `kid` refetches at most once per 10 s per isolate, and gets 503 while
+  that refetch is running or has failed)
 - `iss` `accounts.google.com` or `https://accounts.google.com`
 - `aud` and `azp` equal to `GOOGLE_CLIENT_ID` (a service account can choose its
   token's `aud`, not its `azp`)
@@ -136,12 +138,13 @@ Licensing is not required. The package and challenge are checked before Google i
 called, but anyone can fetch a challenge, so junk tokens still reach Google. Google clears the verdicts of a token decoded a second time, so no nonce
 is stored (not yet confirmed with a real token). `client_id` is random: verdicts
 carry no install ID. Default quotas are 10,000 token requests and 10,000 decodes
-per app per day. `GOOGLE_BASE` replaces both Google origins, for tests only.
+per app per day. `GOOGLE_BASE` replaces both Google origins, for tests only;
+it is ignored unless it points at this machine.
 
 A request with two proofs, or part of one, gets 401. A body over 32 KB gets 413.
 If Google cannot be reached or answers with anything but success or 400, register
 returns 503: retry later. `GOOGLE_BASE` also replaces the origin of Google's
-sign-in keys.
+sign-in keys, under the same condition.
 
 ### `GET /v1/challenge`
 

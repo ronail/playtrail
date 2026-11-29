@@ -333,8 +333,8 @@ const idToken = ({ claims = {}, header = {}, signer = (data) => edSign("sha256",
   })}`;
   return `${unsigned}.${signer(Buffer.from(unsigned)).toString("base64url")}`;
 };
-const postGoogle = (token, { headers = {}, extra = {} } = {}) =>
-  postRegister(undefined, { headers, body: JSON.stringify({ google_id_token: token, ...extra }) });
+const postGoogle = (token, { ip, headers = {}, extra = {} } = {}) =>
+  postRegister(ip, { headers, body: JSON.stringify({ google_id_token: token, ...extra }) });
 const googleClient = async (options) => {
   const res = await postGoogle(idToken(options));
   assert.equal(res.status, 200);
@@ -546,4 +546,86 @@ test("register limit covers a whole IPv6 /64", { skip: !!remote }, async () => {
     limited = (await postRegister(same[i % same.length])).status === 429;
   assert.ok(limited, "no 429 within one /64");
   assert.equal((await postRegister("2001:db8:0:2::1")).status, 200, "neighbouring /64");
+});
+
+test("register is rate limited for google sign-in too", { skip: !!remote }, async () => {
+  const token = idToken();
+  await assertLimit(limits.register, 200, () => postGoogle(token, { ip: "198.51.100.2" }));
+});
+
+test("bad signatures do not use up a client's upload allowance", { skip: !!remote }, async () => {
+  const client = await register();
+  const bad = Buffer.alloc(32).toString("base64");
+  for (let i = 0; i < limits.upload + 2; i++)
+    assert.equal((await put(client, "x\n", { signature: bad, wait: false })).status, 401);
+  assert.equal((await put(client, "x\n", { wait: false })).status, 201);
+});
+
+// Without the guard, a token with no aud and no azp would match the unset ID.
+test("google sign-in is refused without a client id", { skip: !!remote, timeout: 60_000 }, async () => {
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  const dir = mkdtempSync(join(tmpdir(), "playtrail-"));
+  const bare = spawn(process.execPath, ["scripts/wrangler.mjs", "dev", "--port", String(port), "--var", "MASTER_KEY:test-only-key",
+    "--var", `GOOGLE_BASE:http://127.0.0.1:${googleStub.address().port}`, "--persist-to", dir],
+    { stdio: ["ignore", "ignore", "inherit"], detached: true });
+  try {
+    const url = `http://localhost:${port}`;
+    const deadline = Date.now() + 30_000;
+    while (!(await fetch(url).catch(() => null))) {
+      assert.ok(Date.now() < deadline && bare.exitCode === null, "wrangler dev did not start");
+      await sleep(250);
+    }
+    const body = JSON.stringify({ google_id_token: idToken({ claims: { aud: undefined, azp: undefined } }) });
+    assert.equal((await fetch(`${url}/v1/register`, { method: "POST", body })).status, 401);
+  } finally {
+    if (bare.exitCode === null) process.kill(-bare.pid);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Google rotates its keys; a copy cached before the rotation must not lock players out until it expires.
+test("an unknown kid refetches the keys, at most once per cooldown", { skip: !!remote, timeout: 60_000 }, async () => {
+  const next = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const jwk = (pair, kid) => ({ ...pair.publicKey.export({ format: "jwk" }), kid, alg: "RS256", use: "sig" });
+  const rotated = () => idToken({ header: { kid: "next-kid" }, signer: (data) => edSign("sha256", data, next.privateKey) });
+  stub.certsCache = "public, max-age=25";
+  try {
+    await googleClient(); // caches the old keys
+    stub.certsBody = { keys: [jwk(google, KID), jwk(next, "next-kid")] };
+    const before = stub.certsFetches;
+    assert.equal((await postGoogle(rotated())).status, 401, "inside the cooldown");
+    assert.equal(stub.certsFetches, before);
+    await sleep(10_100);
+    stub.certsStatus = 500;
+    assert.equal((await postGoogle(rotated())).status, 503, "refetch failed");
+    assert.equal((await postGoogle(rotated())).status, 503, "still retryable, without another fetch");
+    assert.equal(stub.certsFetches, before + 1);
+    await googleClient(); // the old key still works
+    stub.certsStatus = 200;
+    stub.certsCache = "no-store"; // so the next copy leaves nothing cached for later runs
+    await sleep(10_100);
+    assert.equal((await postGoogle(rotated())).status, 200, "after the cooldown");
+    assert.equal(stub.certsFetches, before + 2);
+  } finally {
+    stub.certsStatus = 200;
+    stub.certsCache = "no-store";
+    stub.certsBody = null;
+  }
+});
+
+test("junk kids refetch once per cooldown", { skip: !!remote, timeout: 60_000 }, async () => {
+  stub.certsCache = "public, max-age=12";
+  try {
+    await googleClient();
+    const before = stub.certsFetches;
+    await sleep(10_100);
+    stub.certsCache = "public, max-age=1";
+    for (let i = 0; i < 3; i++) assert.equal((await postGoogle(idToken({ header: { kid: "junk" } }))).status, 401);
+    assert.equal(stub.certsFetches, before + 1);
+  } finally {
+    stub.certsCache = "no-store";
+  }
 });
