@@ -324,6 +324,7 @@ const idToken = ({ claims = {}, header = {}, signer = (data) => edSign("sha256",
   const unsigned = `${part({ alg: "RS256", kid: KID, typ: "JWT", ...header })}.${part({
     iss: "https://accounts.google.com",
     aud: CLIENT_ID,
+    azp: CLIENT_ID,
     sub: "1234567890",
     name: "Zoë 李",
     iat: now(),
@@ -362,6 +363,9 @@ test("bad google tokens are refused", { skip: !!remote }, async () => {
     "other issuer": { claims: { iss: "https://example.com" } },
     "other audience": { claims: { aud: "other" } },
     "audience list": { claims: { aud: [CLIENT_ID] } },
+    // Anyone can mint a Google-signed token for any audience with a service account; its azp is its own ID.
+    "service account": { claims: { azp: "1234567890" } },
+    "no azp": { claims: { azp: undefined } },
     "expired": { claims: { exp: now() - 1 } },
     "no exp": { claims: { exp: undefined } },
     "old iat": { claims: { iat: now() - 301 } },
