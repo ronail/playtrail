@@ -94,7 +94,8 @@ The Worker requires all of:
 - `alg` `RS256`, and a signature that verifies against the key `kid` names in
   `https://www.googleapis.com/oauth2/v3/certs` (cached per `Cache-Control`)
 - `iss` `accounts.google.com` or `https://accounts.google.com`
-- `aud` equal to `GOOGLE_CLIENT_ID`
+- `aud` and `azp` equal to `GOOGLE_CLIENT_ID` (a service account can choose its
+  token's `aud`, not its `azp`)
 - `exp` not passed, and `iat` within 300 s of the server, either side
 - a non-empty `sub`
 
