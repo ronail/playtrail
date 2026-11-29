@@ -29,3 +29,22 @@ A real web sign-in token's `azp` equals the client ID: checked by hand on
 printed `yes`. The person who signed in reported it; output was not captured.
 
 Not tested: a real service-account token, and the fix on a deployment.
+
+A named regression test was added afterwards, `a service account token cannot
+register`. With the `azp` line removed from `src/proof.ts`:
+
+```
+not ok 14 - bad google tokens are refused (no azp)
+not ok 15 - a service account token cannot register
+# tests 30
+# pass 28
+# fail 2
+```
+
+With the fix:
+
+```
+# tests 30
+# pass 30
+# fail 0
+```

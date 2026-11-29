@@ -363,8 +363,6 @@ test("bad google tokens are refused", { skip: !!remote }, async () => {
     "other issuer": { claims: { iss: "https://example.com" } },
     "other audience": { claims: { aud: "other" } },
     "audience list": { claims: { aud: [CLIENT_ID] } },
-    // Anyone can mint a Google-signed token for any audience with a service account; its azp is its own ID.
-    "service account": { claims: { azp: "1234567890" } },
     "no azp": { claims: { azp: undefined } },
     "expired": { claims: { exp: now() - 1 } },
     "no exp": { claims: { exp: undefined } },
@@ -383,6 +381,15 @@ test("bad google tokens are refused", { skip: !!remote }, async () => {
   };
   for (const [name, options] of Object.entries(cases))
     assert.equal((await postGoogle(idToken(options))).status, 401, name);
+});
+
+// Regression: anyone can mint a Google-signed token for any aud with a service account. Its azp and
+// sub are the account's own ID, and everything else passes.
+test("a service account token cannot register", { skip: !!remote }, async () => {
+  const id = "107517467455664443765";
+  const claims = { sub: id, azp: id, email: "bot@example.iam.gserviceaccount.com", email_verified: true };
+  assert.equal((await postGoogle(idToken({ claims }))).status, 401);
+  assert.equal((await postGoogle(idToken({ claims: { ...claims, azp: CLIENT_ID } }))).status, 200, "only azp is refused");
 });
 
 test("junk google requests never fetch keys", { skip: !!remote }, async () => {
