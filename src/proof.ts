@@ -168,7 +168,7 @@ export async function fromGoogle(token: unknown, env: GoogleEnv): Promise<{ sub:
   const parts = token.split(".");
   if (parts.length !== 3) return 401;
   let header: { alg?: unknown; kid?: unknown };
-  let claims: { iss?: unknown; aud?: unknown; exp?: unknown; iat?: unknown; sub?: unknown };
+  let claims: { iss?: unknown; aud?: unknown; azp?: unknown; exp?: unknown; iat?: unknown; sub?: unknown };
   let signature: Uint8Array;
   try {
     const json = (text: string) => JSON.parse(new TextDecoder().decode(fromBase64Url(text))) ?? {};
@@ -177,12 +177,14 @@ export async function fromGoogle(token: unknown, env: GoogleEnv): Promise<{ sub:
   } catch {
     return 401;
   }
-  const { iss, aud, exp, iat, sub } = claims;
+  const { iss, aud, azp, exp, iat, sub } = claims;
   // All before fetching keys.
   const ok =
     header.alg === "RS256" &&
     (iss === "https://accounts.google.com" || iss === "accounts.google.com") &&
     aud === env.GOOGLE_CLIENT_ID &&
+    // A service account can mint a token with any aud, but its azp is its own ID.
+    azp === env.GOOGLE_CLIENT_ID &&
     typeof exp === "number" && exp > Date.now() / 1000 &&
     // Google's token lives about an hour; this is what limits a stolen one.
     typeof iat === "number" && fresh(iat);

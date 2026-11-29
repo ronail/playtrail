@@ -1,6 +1,6 @@
 # ADR-0006: Web players register with Google sign-in
 
-**Status:** Accepted. Built 2026-11-28, not deployed. Tested only with tokens signed by a local stand-in.
+**Status:** Accepted. Deployed; checked with a real Google token on 2026-11-29 ([evidence](../evidence/2026-11-29-google-signin-real-token.md)).
 **Date:** 2026-11-28
 
 ## Context
@@ -29,6 +29,7 @@ the [design](../superpowers/specs/2026-11-27-google-signin-design.md).
 - Replaces the "no accounts" choice of
   [ADR-0003](0003-registration-requires-app-proof.md) for web.
 - One ID per account; many accounts still give many IDs.
+- Service-account tokens are refused by requiring `azp` to be the client ID.
 - A privacy policy and erasure requests are now needed.
 - No per-player revocation, and rotating `MASTER_KEY` changes every ID.
 - Registration depends on Google being reachable.

@@ -94,7 +94,8 @@ The Worker requires all of:
 - `alg` `RS256`, and a signature that verifies against the key `kid` names in
   `https://www.googleapis.com/oauth2/v3/certs` (cached per `Cache-Control`)
 - `iss` `accounts.google.com` or `https://accounts.google.com`
-- `aud` equal to `GOOGLE_CLIENT_ID`
+- `aud` and `azp` equal to `GOOGLE_CLIENT_ID` (a service account can choose its
+  token's `aud`, not its `azp`)
 - `exp` not passed, and `iat` within 300 s of the server, either side
 - a non-empty `sub`
 
@@ -381,6 +382,10 @@ registration proofs were deployed
   uploads work with the key returned.
 - `GET /v1/challenge` returns 200.
 
+Checked by hand, 2026-11-29, with a real Google account from a browser page on
+`localhost` ([evidence](evidence/2026-11-29-google-signin-real-token.md)):
+registration and uploads work, and signing in again gives the same `client_id`.
+
 Still to verify:
 
 - An overridden rate limit on a deployment. Overrides are tested only locally and
@@ -389,7 +394,7 @@ Still to verify:
 - On a deployment: the IPv6 /64 register limit applies and preview URLs are off.
 - Android with a real token: it registers, and reuse is refused. Also CPU time
   of the RS256 signature.
-- Google sign-in with a real token, on a deployment and from a Godot web export.
+- Google sign-in from a Godot web export and from a game's HTTPS origin.
   A throwaway Godot 4.7 export only loaded Google's script and drew the button.
   Also whether Google ever returns a token issued more than 300 s earlier.
 - Expiry: object

@@ -1,6 +1,6 @@
 # Google sign-in for web registration
 
-Status: approved and built, 2026-11-28. Not deployed.
+Status: approved and built, 2026-11-28. Deployed; real sign-in checked 2026-11-29.
 
 ## Intent
 
@@ -27,6 +27,8 @@ The Worker requires all of:
   `https://www.googleapis.com/oauth2/v3/certs`
 - `iss` is `accounts.google.com` or `https://accounts.google.com`
 - `aud` equals `GOOGLE_CLIENT_ID`
+- `azp` equals `GOOGLE_CLIENT_ID` (added after review, 2026-11-29: refuses
+  service-account tokens)
 - `exp` has not passed
 - `iat` is within 300 s of the server's time, either side
 - `sub` is a non-empty string
