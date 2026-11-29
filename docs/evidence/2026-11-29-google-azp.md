@@ -28,7 +28,8 @@ A real web sign-in token's `azp` equals the client ID: checked by hand on
 2026-11-29 from the `localhost` page, which compared `azp` with `aud` and
 printed `yes`. The person who signed in reported it; output was not captured.
 
-Not tested: a real service-account token, and the fix on a deployment.
+Not tested before merge: a real service-account token, and the fix on a
+deployment (see below).
 
 A named regression test was added afterwards, `a service account token cannot
 register`. With the `azp` line removed from `src/proof.ts`:
@@ -48,3 +49,19 @@ With the fix:
 # pass 30
 # fail 0
 ```
+
+## On the deployment, after merge
+
+2026-11-29, a real Google account from the `localhost` page, against the
+deployed fix. Printed output, `client_id` redacted:
+
+```
+token azp equals client ID: yes (expect yes)
+register: 200 (expect 200)
+client_id: <redacted>
+same client_id as last time: yes
+upload: 201 (expect 201)
+same upload again: 200 (expect 200)
+```
+
+Still not tested: a real service-account token.
