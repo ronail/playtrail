@@ -24,6 +24,8 @@ npm run check: tsc --noEmit, no errors
 Tests ran from a temporary copy of the test file on port 8791, because another
 local process held 8787.
 
-Not tested: a real service-account token, and a real web sign-in token's `azp`.
-If the latter is not the client ID, every sign-in gets 401, so check it before
-merging.
+A real web sign-in token's `azp` equals the client ID: checked by hand on
+2026-11-29 from the `localhost` page, which compared `azp` with `aud` and
+printed `yes`. The person who signed in reported it; output was not captured.
+
+Not tested: a real service-account token, and the fix on a deployment.
