@@ -1,6 +1,6 @@
 # Google sign-in for web registration
 
-Status: approved and built, 2026-11-28. Not deployed.
+Status: approved and built, 2026-11-28. Deployed; real sign-in checked 2026-11-29.
 
 ## Intent
 

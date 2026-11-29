@@ -1,6 +1,6 @@
 # ADR-0006: Web players register with Google sign-in
 
-**Status:** Accepted. Built 2026-11-28, not deployed. Tested only with tokens signed by a local stand-in.
+**Status:** Accepted. Deployed; checked with a real Google token on 2026-11-29 ([evidence](../evidence/2026-11-29-google-signin-real-token.md)).
 **Date:** 2026-11-28
 
 ## Context

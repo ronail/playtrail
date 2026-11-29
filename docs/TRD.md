@@ -381,6 +381,10 @@ registration proofs were deployed
   uploads work with the key returned.
 - `GET /v1/challenge` returns 200.
 
+Checked by hand, 2026-11-29, with a real Google account from a browser page on
+`localhost` ([evidence](evidence/2026-11-29-google-signin-real-token.md)):
+registration and uploads work, and signing in again gives the same `client_id`.
+
 Still to verify:
 
 - An overridden rate limit on a deployment. Overrides are tested only locally and
@@ -389,7 +393,7 @@ Still to verify:
 - On a deployment: the IPv6 /64 register limit applies and preview URLs are off.
 - Android with a real token: it registers, and reuse is refused. Also CPU time
   of the RS256 signature.
-- Google sign-in with a real token, on a deployment and from a Godot web export.
+- Google sign-in from a Godot web export and from a game's HTTPS origin.
   A throwaway Godot 4.7 export only loaded Google's script and drew the button.
   Also whether Google ever returns a token issued more than 300 s earlier.
 - Expiry: object
