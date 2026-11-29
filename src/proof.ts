@@ -52,6 +52,13 @@ async function validChallenge(value: string, masterKey: string): Promise<boolean
   return crypto.subtle.verify("HMAC", key, bytes, enc.encode(`challenge\n${ts}`));
 }
 
+export const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+
+// Whoever answers at GOOGLE_BASE is trusted as Google, so only this machine may.
+function localBase({ GOOGLE_BASE }: { GOOGLE_BASE?: string }): string | undefined {
+  return GOOGLE_BASE && LOCAL_HOSTS.includes(new URL(GOOGLE_BASE).hostname) ? GOOGLE_BASE : undefined;
+}
+
 export interface PlayEnv {
   MASTER_KEY: string;
   ANDROID_APPS?: string; // {"<package>":["<certificate digest>"]}
@@ -106,14 +113,14 @@ export async function fromPlay(body: Uint8Array, env: PlayEnv): Promise<200 | 40
   const assertion = await serviceJwt(JSON.parse(env.GOOGLE_SA_KEY)); // bad key: 500
   let verdict: Verdict;
   try {
-    const token = await fetch(env.GOOGLE_BASE ? `${env.GOOGLE_BASE}/token` : TOKEN_URL, {
+    const token = await fetch(localBase(env) ? `${localBase(env)}/token` : TOKEN_URL, {
       method: "POST",
       body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!token.ok) throw new Error(`Google token: ${token.status}`);
     const { access_token } = (await token.json()) as { access_token: string };
-    const origin = env.GOOGLE_BASE ?? "https://playintegrity.googleapis.com";
+    const origin = localBase(env) ?? "https://playintegrity.googleapis.com";
     const decoded = await fetch(`${origin}/v1/${encodeURIComponent(pkg)}:decodeIntegrityToken`, {
       method: "POST",
       headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
@@ -146,19 +153,31 @@ export interface GoogleEnv {
 }
 
 type Jwk = JsonWebKey & { kid?: string };
-// Per isolate. An unknown kid does not refetch. Unsigned tokens with valid claims can still cause
-// a fetch while nothing is cached; only the register limit bounds that.
-let certs: { url: string; keys: Jwk[]; expires: number } | undefined;
+// Per isolate. Unsigned tokens with valid claims can cause a fetch while nothing is cached, or for an
+// unknown kid; only the register limit bounds the first.
+// ponytail: after a rotation, an unknown kid waits up to COOLDOWN for new keys; one refetch per
+// COOLDOWN per isolate, however many junk kids arrive.
+const COOLDOWN = 10_000;
+// unsure: a refetch is running or failed, so "no such kid" is not an answer yet.
+let certs: { url: string; keys: Jwk[]; expires: number; tried: number; unsure?: boolean } | undefined;
 
-async function googleKeys(env: GoogleEnv): Promise<Jwk[]> {
-  const url = `${env.GOOGLE_BASE ?? "https://www.googleapis.com"}/oauth2/v3/certs`;
-  if (certs?.url === url && Date.now() < certs.expires) return certs.keys;
+async function googleKeys(env: GoogleEnv, kid: unknown): Promise<Jwk[]> {
+  const url = `${localBase(env) ?? "https://www.googleapis.com"}/oauth2/v3/certs`;
+  if (certs?.url === url && Date.now() < certs.expires) {
+    if (certs.keys.some((key) => key.kid === kid)) return certs.keys;
+    if (Date.now() - certs.tried < COOLDOWN) {
+      if (certs.unsure) throw new Error("Google keys: refetch not done");
+      return certs.keys;
+    }
+    certs.tried = Date.now(); // before the fetch, so a failing one is not repeated either
+    certs.unsure = true; // a successful fetch replaces certs
+  }
   const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`Google keys: ${res.status}`);
   const { keys } = (await res.json()) as { keys: Jwk[] };
   if (!Array.isArray(keys)) throw new Error("Google keys: no keys");
   const maxAge = Number(/max-age=(\d+)/.exec(res.headers.get("cache-control") ?? "")?.[1] ?? 0);
-  certs = { url, keys, expires: Date.now() + (maxAge - Number(res.headers.get("age") ?? 0)) * 1000 };
+  certs = { url, keys, expires: Date.now() + (maxAge - Number(res.headers.get("age") ?? 0)) * 1000, tried: Date.now() };
   return keys;
 }
 
@@ -192,7 +211,7 @@ export async function fromGoogle(token: unknown, env: GoogleEnv): Promise<{ sub:
 
   let keys: Jwk[];
   try {
-    keys = await googleKeys(env);
+    keys = await googleKeys(env, header.kid);
   } catch (err) {
     console.error(err);
     return 503;

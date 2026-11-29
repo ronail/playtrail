@@ -1,4 +1,4 @@
-import { fromBuild, fromGoogle, fromPlay, hmacKey, newChallenge, toBase64Url, type GoogleEnv, type PlayEnv } from "./proof";
+import { fromBuild, fromGoogle, fromPlay, hmacKey, LOCAL_HOSTS, newChallenge, toBase64Url, type GoogleEnv, type PlayEnv } from "./proof";
 
 interface Env extends PlayEnv, GoogleEnv {
   BUCKET: R2Bucket;
@@ -15,7 +15,6 @@ const CORS = {
   "Access-Control-Allow-Headers": "Content-Type, X-Signature, X-Build, X-Timestamp, X-Build-Signature",
   "Access-Control-Max-Age": "86400",
 };
-const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]; // where plain HTTP is allowed
 const enc = new TextEncoder();
 
 const reply = (status: number, text?: string) => new Response(text ?? null, { status });
@@ -114,6 +113,7 @@ async function upload(req: Request, env: Env, id: string, batch: string): Promis
 async function handle(req: Request, env: Env): Promise<Response> {
   const { protocol, hostname, pathname } = new URL(req.url);
   // Refused, not redirected: a client on http:// must be fixed, or it keeps sending in the clear.
+  // Plain HTTP is allowed on localhost only.
   if (protocol === "http:" && !LOCAL_HOSTS.includes(hostname)) return reply(403, "use https");
   if (req.method === "OPTIONS") return reply(204);
   if (req.method === "GET" && pathname === "/v1/challenge")
