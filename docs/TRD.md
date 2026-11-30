@@ -265,6 +265,41 @@ owner who is slow, or offline for `after` seconds, loses the secret to anyone in
 `release.to` who claims; after release it cannot be taken back. Actions are
 compared by the server's clock only.
 
+**Shuffle**: `POST /v1/rooms/{room}/hands/{hand}/shuffle` (`hand` is `[\w-]{1,64}`;
+path regex `^/v1/rooms/([\w-]{22,64})/hands/([\w-]{1,64})/shuffle$`). Signed
+text is `room:shuffle\n{room}/{hand}\n{timestamp}\n` plus the raw body, so a
+signature is good for one hand only. Same order of checks as an append, with
+`ROOM_LIMIT`. Body, at most 32 KB:
+
+```json
+{"ids": [<1..1000 unique strings or safe integers>],
+ "seats": [{"user": "<id>", "count": 1, "to": ["<id>", ...], "release": {"to": [...], "after": 5}}]}
+```
+
+1 to 16 seats; `to` is 1 to 16 IDs (default `[user]`); `release` is as for an
+append; the counts sum to at most `ids.length`; other fields are 400. 201
+`{"seqs": [...]}` (one per seat in order, then the public action), 409 when this
+room already shuffled this `hand` (by anyone), 400 for a bad body.
+
+The Durable Object shuffles (Fisher-Yates, `crypto.getRandomValues` with
+rejection sampling, so no modulo bias), then deals `count` ids to each seat in
+order. Each dealt id gets 16 random bytes as a salt (base64url, no padding). Its
+hash is `base64url(SHA-256(UTF-8(JSON.stringify([id, salt]))))`, `id` being the
+value as `JSON.stringify` renders it after parsing (`1.0` hashes as `1`). The hashes are computed first (the digest is async);
+the "already shuffled" check and all the inserts that follow have no `await`
+between them, so a hand is dealt once even under parallel requests. Appended
+actions (`by` = caller, ID `shuffle:{hand}:{i}` and `shuffle:{hand}`, which a
+client's ID cannot match because of `:`):
+
+- per seat `i`: `public {type: "shuffle-deal", hand, seat: i}`, `private {ids, salts}`,
+  `visible_to` = `to`, and the seat's `release`;
+- last, public `{type: "shuffle", hand, ids, seats: [{user, count, to, release, hashes}]}`
+  with each seat's `hashes` sorted, so they don't show which card is which.
+
+A client that later sees `ids` and `salts` checks them against the hashes.
+Whoever the shuffle is private to learns them; the server sees all of them, as for
+any `private`.
+
 ### CORS
 
 `X-Signature` and `application/x-ndjson` trigger a preflight. Answer `OPTIONS`

@@ -1,5 +1,20 @@
 const ID = /^[\w-]{1,64}$/;
+import { toBase64Url } from "./proof";
+
 const ids = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 16 && v.every((x) => typeof x === "string" && ID.test(x));
+
+// Same checks as an append's release.
+const releaseOk = (r: any) =>
+  !!r && typeof r === "object" && Object.keys(r).length === 2 && ids(r.to) && Number.isSafeInteger(r.after) && r.after >= 1 && r.after <= 3600;
+
+// Uniform in [0, n): reject the tail of the range that would bias a modulo.
+function below(n: number): number {
+  const limit = 2 ** 32 - (2 ** 32 % n);
+  const x = new Uint32Array(1);
+  do crypto.getRandomValues(x);
+  while (x[0] >= limit);
+  return x[0] % n;
+}
 
 // One room, one object: it handles one request at a time, and there is no await between
 // reading the last seq and inserting, so numbering cannot race. Only the Worker calls it,
@@ -39,7 +54,82 @@ export class Room {
       });
   }
 
+  // POST /shuffle/<hand>. The hashes (async) are made first; the check and the inserts that follow
+  // have no await, so nothing can interleave and a hand is dealt at most once.
+  private async shuffle(by: string, hand: string, text: string): Promise<Response> {
+    const bad = () => new Response("bad body", { status: 400 });
+    let b: any;
+    try {
+      b = JSON.parse(text);
+    } catch {
+      return bad();
+    }
+    if (!b || typeof b !== "object" || Object.keys(b).length !== 2 || !Array.isArray(b.ids) || !Array.isArray(b.seats)) return bad();
+    const all: (string | number)[] = b.ids;
+    if (all.length > 1000 || b.seats.length < 1 || b.seats.length > 16) return bad();
+    if (!all.every((x) => typeof x === "string" || Number.isSafeInteger(x)) || new Set(all.map((x) => JSON.stringify(x))).size !== all.length) return bad();
+    let total = 0;
+    const seats: { user: string; count: number; to: string[]; release?: { to: string[]; after: number } }[] = [];
+    for (const s of b.seats) {
+      if (!s || typeof s !== "object" || Array.isArray(s)) return bad();
+      const { user, count, to = [user], release, ...rest } = s;
+      if (
+        Object.keys(rest).length || typeof user !== "string" || !ID.test(user) || !Number.isSafeInteger(count) || count < 1 ||
+        !ids(to) || !to.length || (release !== undefined && !releaseOk(release))
+      )
+        return bad();
+      total += count;
+      seats.push({ user, count, to, release });
+    }
+    if (total > all.length) return bad();
+    if (this.sql.exec("SELECT 1 FROM actions WHERE id = ?", `shuffle:${hand}`).toArray().length) return new Response("already shuffled", { status: 409 });
+
+    const deck = [...all];
+    for (let i = deck.length - 1; i > 0; i--) {
+      const j = below(i + 1);
+      [deck[i], deck[j]] = [deck[j], deck[i]];
+    }
+    let at = 0;
+    const dealt = await Promise.all(
+      seats.map(async (s) => {
+        const mine = deck.slice(at, (at += s.count));
+        const salts = mine.map(() => toBase64Url(crypto.getRandomValues(new Uint8Array(16))));
+        const hashes = await Promise.all(
+          mine.map(async (id, i) => toBase64Url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([id, salts[i]]))))),
+        );
+        return { ids: mine, salts, hashes: hashes.sort() };
+      }),
+    );
+
+    // No await from here on.
+    if (this.sql.exec("SELECT 1 FROM actions WHERE id = ?", `shuffle:${hand}`).toArray().length) return new Response("already shuffled", { status: 409 });
+    const now = new Date();
+    const put = (id: string, pub: unknown, priv?: unknown, vt?: string[], release?: unknown) =>
+      this.sql
+        .exec(
+          'INSERT INTO actions ("by", id, at, at_ms, public, private, visible_to, release) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq',
+          by, id, now.toISOString(), now.getTime(), JSON.stringify(pub), priv === undefined ? null : JSON.stringify(priv),
+          vt ? JSON.stringify(vt) : null, release === undefined ? null : JSON.stringify(release),
+        )
+        .one().seq as number;
+    // `:` is not allowed in a client's action ID, so these cannot collide with or be squatted by one.
+    const seqs = seats.map((s, i) =>
+      put(`shuffle:${hand}:${i}`, { type: "shuffle-deal", hand, seat: i }, { ids: dealt[i].ids, salts: dealt[i].salts }, s.to, s.release),
+    );
+    seqs.push(
+      put(`shuffle:${hand}`, {
+        type: "shuffle",
+        hand,
+        ids: all,
+        seats: seats.map((s, i) => ({ user: s.user, count: s.count, to: s.to, release: s.release, hashes: dealt[i].hashes })),
+      }),
+    );
+    return Response.json({ seqs }, { status: 201 });
+  }
+
   async fetch(req: Request): Promise<Response> {
+    const hand = /^\/shuffle\/([\w-]+)$/.exec(new URL(req.url).pathname)?.[1];
+    if (hand) return this.shuffle(req.headers.get("X-By") ?? "", hand, await req.text());
     if (req.method === "GET") {
       const after = Number(new URL(req.url).searchParams.get("after"));
       const me = req.headers.get("X-By") ?? "";

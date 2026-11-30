@@ -15,6 +15,7 @@ interface Env extends PlayEnv, GoogleEnv {
 const MAX = 32 * 1024;
 const LOG_PATH = /^\/v1\/logs\/([\w-]{1,64})\/([\w-]{1,64})$/;
 const ROOM_PATH = /^\/v1\/rooms\/([\w-]{22,64})\/actions$/;
+const SHUFFLE_PATH = /^\/v1\/rooms\/([\w-]{22,64})\/hands\/([\w-]{1,64})\/shuffle$/;
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
@@ -119,7 +120,8 @@ async function upload(req: Request, env: Env, id: string, batch: string): Promis
 }
 
 // The caller is X-Client. Its signature covers the operation and room, so it is no upload signature.
-async function room(req: Request, env: Env, name: string, url: URL): Promise<Response> {
+// A shuffle (hand set) is a POST signed over `room/hand`, so it cannot be replayed on another hand.
+async function room(req: Request, env: Env, name: string, url: URL, hand?: string): Promise<Response> {
   const append = req.method === "POST";
   let body: Uint8Array = new Uint8Array(0);
   if (append) {
@@ -134,13 +136,13 @@ async function room(req: Request, env: Env, name: string, url: URL): Promise<Res
   const client = req.headers.get("x-client") ?? "";
   const ts = req.headers.get("x-timestamp") ?? "";
   if (!/^[\w-]{1,64}$/.test(client) || !/^\d+$/.test(ts) || !fresh(Number(ts))) return reply(401, "unauthorized");
-  const prefix = `room:${append ? "append" : "read"}\n${name}\n${ts}\n`;
+  const prefix = `room:${hand ? "shuffle" : append ? "append" : "read"}\n${hand ? `${name}/${hand}` : name}\n${ts}\n`;
   if (!(await signed(req, env, client, prefix, append ? body : enc.encode(after)))) return reply(401, "unauthorized");
 
   if (!(await (append ? env.ROOM_LIMIT : env.POLL_LIMIT).limit({ key: client })).success) return reply(429, "slow down");
 
   const stub = env.ROOMS.get(env.ROOMS.idFromName(name));
-  const res = await stub.fetch(append ? "https://room/" : `https://room/?after=${after}`, {
+  const res = await stub.fetch(hand ? `https://room/shuffle/${hand}` : append ? "https://room/" : `https://room/?after=${after}`, {
     method: req.method,
     headers: { "X-By": client },
     body: append ? body.slice() : undefined,
@@ -161,6 +163,8 @@ async function handle(req: Request, env: Env): Promise<Response> {
   if (log) return upload(req, env, log[1], log[2]);
   const rooms = (req.method === "POST" || req.method === "GET") && ROOM_PATH.exec(pathname);
   if (rooms) return room(req, env, rooms[1], new URL(req.url));
+  const shuffle = req.method === "POST" && SHUFFLE_PATH.exec(pathname);
+  if (shuffle) return room(req, env, shuffle[1], new URL(req.url), shuffle[2]);
   return reply(404, "not found");
 }
 
