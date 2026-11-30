@@ -1,4 +1,5 @@
 const ID = /^[\w-]{1,64}$/;
+const ids = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 16 && v.every((x) => typeof x === "string" && ID.test(x));
 
 // One room, one object: it handles one request at a time, and there is no await between
 // reading the last seq and inserting, so numbering cannot race. Only the Worker calls it,
@@ -9,34 +10,73 @@ export class Room {
   constructor(ctx: DurableObjectState) {
     this.sql = ctx.storage.sql;
     this.sql.exec(
-      'CREATE TABLE IF NOT EXISTS actions (seq INTEGER PRIMARY KEY, "by" TEXT NOT NULL, id TEXT NOT NULL, at TEXT NOT NULL, public TEXT NOT NULL, UNIQUE ("by", id))',
+      'CREATE TABLE IF NOT EXISTS actions (seq INTEGER PRIMARY KEY, "by" TEXT NOT NULL, id TEXT NOT NULL, at TEXT NOT NULL, at_ms INTEGER NOT NULL, public TEXT NOT NULL, private TEXT, visible_to TEXT, release TEXT, claim INTEGER, UNIQUE ("by", id))',
     );
+    // Rooms made before visibility existed: add the missing columns.
+    const have = new Set(this.sql.exec("SELECT name FROM pragma_table_info('actions')").toArray().map((r) => r.name));
+    for (const col of ["at_ms INTEGER NOT NULL DEFAULT 0", "private TEXT", "visible_to TEXT", "release TEXT", "claim INTEGER"])
+      if (!have.has(col.split(" ")[0])) this.sql.exec(`ALTER TABLE actions ADD COLUMN ${col}`);
   }
 
   private last = () => this.sql.exec("SELECT COALESCE(MAX(seq), 0) AS n FROM actions").one().n as number;
 
+  // Claim and release: `me` is in release.to, and one of its claims on `seq` is `after` s old with
+  // no action by anyone in visible_to inside that window. Once true it stays true: later actions
+  // by the owner are outside the window.
+  private released(seq: number, release: { to: string[]; after: number } | undefined, me: string, vt: string[]) {
+    if (!release?.to.includes(me)) return false;
+    const ms = release.after * 1000;
+    return this.sql
+      .exec('SELECT seq, at_ms FROM actions WHERE "by" = ? AND claim = ? ORDER BY seq', me, seq)
+      .toArray()
+      .some((c) => {
+        const t = c.at_ms as number;
+        // After the claim by seq, not by time: an owner action in the same millisecond still counts.
+        return (
+          Date.now() >= t + ms &&
+          !this.sql.exec('SELECT "by" FROM actions WHERE seq > ? AND at_ms <= ?', c.seq, t + ms).toArray().some((x) => vt.includes(x.by as string))
+        );
+      });
+  }
+
   async fetch(req: Request): Promise<Response> {
     if (req.method === "GET") {
       const after = Number(new URL(req.url).searchParams.get("after"));
+      const me = req.headers.get("X-By") ?? "";
       const actions = this.sql
-        .exec('SELECT seq, "by", at, id, public FROM actions WHERE seq > ? ORDER BY seq LIMIT 500', after)
+        .exec("SELECT * FROM actions WHERE seq > ? ORDER BY seq LIMIT 500", after)
         .toArray()
-        .map((row) => ({ ...row, public: JSON.parse(row.public as string) }));
+        .map((r) => {
+          const vt: string[] = r.visible_to ? JSON.parse(r.visible_to as string) : [];
+          const release = r.release ? JSON.parse(r.release as string) : undefined;
+          const out: Record<string, unknown> = { seq: r.seq, by: r.by, at: r.at, id: r.id, public: JSON.parse(r.public as string) };
+          if (vt.length) out.visible_to = vt;
+          if (release) out.release = release;
+          if (r.claim !== null) out.claim = r.claim;
+          if (r.private !== null && (!vt.length || vt.includes(me) || this.released(r.seq as number, release, me, vt)))
+            out.private = JSON.parse(r.private as string);
+          return out;
+        });
       return Response.json({ actions, last: this.last() });
     }
 
     const by = req.headers.get("X-By") ?? "";
-    let body: { after?: unknown; id?: unknown; public?: unknown };
+    let body: { after?: unknown; id?: unknown; public?: unknown; private?: unknown; visible_to?: any; release?: any; claim?: unknown };
     try {
       body = JSON.parse(await req.text());
     } catch {
       return new Response("bad body", { status: 400 });
     }
     // Unknown fields are refused, so a client can never set `by` or `at`.
-    const { after, id, public: data, ...rest } = body ?? {};
+    const { after, id, public: data, private: priv, visible_to: vt, release, claim, ...rest } = body ?? {};
     if (
       !body || typeof body !== "object" || Array.isArray(body) || Object.keys(rest).length ||
-      !Number.isSafeInteger(after) || (after as number) < 0 || typeof id !== "string" || !ID.test(id) || !("public" in body)
+      !Number.isSafeInteger(after) || (after as number) < 0 || typeof id !== "string" || !ID.test(id) || !("public" in body) ||
+      (vt !== undefined && !ids(vt)) ||
+      (release !== undefined &&
+        (!vt?.length || !release || typeof release !== "object" || Object.keys(release).length !== 2 || !ids(release.to) ||
+          !Number.isSafeInteger(release.after) || release.after < 1 || release.after > 3600)) ||
+      (claim !== undefined && (!Number.isSafeInteger(claim) || (claim as number) < 1))
     )
       return new Response("bad body", { status: 400 });
 
@@ -45,8 +85,14 @@ export class Room {
     if (seen) return Response.json({ seq: seen.seq });
     const last = this.last();
     if (after !== last) return Response.json({ last }, { status: 409 });
+    if (claim !== undefined && (claim as number) > last) return new Response("bad body", { status: 400 });
+    const now = new Date();
+    const j = (v: unknown) => (v === undefined ? null : JSON.stringify(v));
     const { seq } = this.sql
-      .exec('INSERT INTO actions ("by", id, at, public) VALUES (?, ?, ?, ?) RETURNING seq', by, id, new Date().toISOString(), JSON.stringify(data))
+      .exec(
+        'INSERT INTO actions ("by", id, at, at_ms, public, private, visible_to, release, claim) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq',
+        by, id, now.toISOString(), now.getTime(), JSON.stringify(data), j(priv), vt?.length ? j(vt) : null, j(release), claim ?? null,
+      )
       .one();
     return Response.json({ seq }, { status: 201 });
   }

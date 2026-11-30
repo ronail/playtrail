@@ -230,15 +230,40 @@ for append, `POLL_LIMIT` for read.
 | 400 | bad body, or a field other than the three above |
 | 401 / 413 / 429 | as above |
 
-Stored per action: `{seq, by, at, id, public}`. `seq` is 1, 2, 3 …; `by` is
+Optional body fields: `private` (any JSON), `visible_to` (up to 16 IDs),
+`release` `{to: [up to 16 IDs], after: 1..3600}` (needs a non-empty `visible_to`)
+and `claim` (the seq of an earlier action). Bad ones are 400.
+
+Stored per action: `{seq, by, at, at_ms, id, public, private, visible_to, release, claim}`
+(`at_ms` is the same time as `at`, for exact comparisons, and is not returned).
+`seq` is 1, 2, 3 …; `by` is
 `X-Client`; `at` is the server's ISO time. The client cannot set them (a body
 with `by` or `at` is 400). `(by, id)` is unique. The Durable Object handles one
 request at a time and reads the last seq and inserts without an `await` between,
 so two submits cannot take the same seq.
 
 **Read**: `GET ...?after=N` (digits, up to 15) returns
-`{"actions": [{seq, by, at, id, public}], "last": <room's last seq>}`, oldest
+`{"actions": [{seq, by, at, id, public, ...}], "last": <room's last seq>}`, oldest
 first, at most 500 with `seq > N`. Clients poll.
+
+**Visibility**: the caller is the verified `X-Client`, never the body or query. An
+action with a non-empty `visible_to` that does not include the caller is still
+returned, with `private` removed and `seq`, `by`, `at`, `id`, `public`,
+`visible_to`, `release` and `claim` kept, so there is no seq gap and others know
+whom to ask. `private` is returned to the caller R when `visible_to` is empty or
+has R, or when all of these hold:
+
+1. R is in `release.to`.
+2. R appended an action with `claim` = that seq.
+3. At least `release.after` s of server time passed since that claim's `at`.
+4. No client in `visible_to` appended anything with `at` in
+   (claim `at`, claim `at` + `after`].
+
+Any one of R's claims may satisfy 2 to 4. Release is permanent: once true, later
+actions by the owner fall outside the window, so it stays true. Accepted risk: an
+owner who is slow, or offline for `after` seconds, loses the secret to anyone in
+`release.to` who claims; after release it cannot be taken back. Actions are
+compared by the server's clock only.
 
 ### CORS
 

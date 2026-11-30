@@ -153,11 +153,31 @@ console.log(await get.json()); // { actions: [{ seq: 1, by, at, id, public }], l
 ```
 
 - `by` (the signed-in client) and `at` (server time) are set by the server. A body
-  with any field other than `after`, `id` and `public` gets 400.
+  with any field other than `after`, `id`, `public`, `private`, `visible_to`,
+  `release` and `claim` gets 400.
 - 409 `{ last }` means someone else took that seq: fetch, update and submit again.
 - Retrying the same `id` after 201 or a lost answer gets 200 with the same `seq`,
   so a client can tell its own retry from a lost race.
 - A read returns at most 500 actions, oldest first; page with `after`.
+
+Hidden information (a hand, a secret). Add `private` (any JSON) and `visible_to`
+(up to 16 client IDs). Everyone else still gets the action, with the same `seq`,
+but without `private`. An empty or absent `visible_to` is public.
+
+```js
+// Only I see my hand. After 30 s, b may see it unless I act in that time.
+const deal = JSON.stringify({ after: 1, id: crypto.randomUUID(), public: { type: "deal" },
+  private: { hand: [3, 9] }, visible_to: [client_id], release: { to: [b], after: 30 } });
+// b, if I vanish: an ordinary append with claim = that seq.
+const claim = JSON.stringify({ after: 2, id: crypto.randomUUID(), public: { type: "claim" }, claim: 2 });
+```
+
+- A client in `release.to` gets `private` once it has appended a `claim` for that
+  seq, `after` seconds (1 to 3600) have passed, and nobody in `visible_to`
+  appended anything in that time. Release is permanent. `release` needs
+  a non-empty `visible_to`; a `claim` must name an earlier seq. Else 400.
+- This is not secrecy from the server or from anyone in `release.to`
+  after release.
 
 ## Deploy
 

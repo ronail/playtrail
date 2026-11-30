@@ -52,6 +52,7 @@ returns them, and rejects a stale submit; clients still validate moves.
 | F7 | Registration and uploads are rate limited |
 | F8 | A client can append an action to a room, submitting the last seq it saw: a stale one is refused, a retry does not append twice |
 | F9 | A client can fetch a room's actions in order, with the sender and time set by the server |
+| F10 | An action can carry a private part for chosen clients, which others get stripped; a listed client can claim it if the owner stays silent for a set time |
 | N1 | No long-lived secret is embedded in the distributed game |
 | N2 | The game stays fully playable when Playtrail is unreachable |
 | N3 | Runs within Cloudflare free tiers at the assumed volume |
