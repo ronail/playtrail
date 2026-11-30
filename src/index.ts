@@ -10,6 +10,7 @@ interface Env extends PlayEnv, GoogleEnv {
   ROOM_LIMIT: RateLimit;
   POLL_LIMIT: RateLimit;
   ROOMS: DurableObjectNamespace;
+  FLAGS?: R2Bucket; // optional public bucket for polling flags (#19)
 }
 
 const MAX = 32 * 1024;
@@ -147,7 +148,21 @@ async function room(req: Request, env: Env, name: string, url: URL, hand?: strin
     headers: { "X-By": client },
     body: append ? body.slice() : undefined,
   });
-  return new Response(res.body, res); // headers of a stub response are immutable
+  if (!env.FLAGS || res.status !== (append ? 201 : 200)) return new Response(res.body, res); // stub headers are immutable
+
+  // Polling flag: an unguessable public object holding only the room's latest seq. Members learn
+  // its name from a read. Best effort: a failed write never fails the append.
+  const flag = `${toBase64Url(await masterMac(env, `flag\n${name}`))}.json`;
+  const data = (await res.json()) as { seq?: number; seqs?: number[]; last?: number };
+  if (!append) return Response.json({ ...data, flag });
+  try {
+    await env.FLAGS.put(flag, JSON.stringify({ seq: data.seq ?? Math.max(...(data.seqs ?? [0])) }), {
+      httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+    });
+  } catch (err) {
+    console.error("flag write failed", err);
+  }
+  return Response.json(data, { status: 201 });
 }
 
 async function handle(req: Request, env: Env): Promise<Response> {

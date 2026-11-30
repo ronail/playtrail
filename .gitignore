@@ -3,3 +3,4 @@ node_modules
 wrangler.limits.toml
 .dev.vars
 .superpowers
+wrangler.test.toml

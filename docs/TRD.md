@@ -300,6 +300,16 @@ A client that later sees `ids` and `salts` checks them against the hashes.
 Whoever the shuffle is private to learns them; the server sees all of them, as for
 any `private`.
 
+### Polling flag
+
+Optional (#19, [ADR-0010](adr/0010-polling-flag.md)). When `FLAGS` is bound, a
+201 append or shuffle puts `{"seq": n}` at
+`base64url(HMAC-SHA256(MASTER_KEY, "flag\n" + room)).json` with
+`Cache-Control: no-store`; a 200 read adds that name as `flag`. A failed put is
+logged and the append still succeeds. The flag bucket holds no action data. Not
+deployed: the public bucket and its custom domain are not set up, and
+R2 write limits per object (about one a second) are unverified.
+
 ### CORS
 
 `X-Signature` and `application/x-ndjson` trigger a preflight. Answer `OPTIONS`
