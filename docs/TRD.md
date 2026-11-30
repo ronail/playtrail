@@ -96,8 +96,10 @@ The Worker requires all of:
   unknown `kid` refetches at most once per 10 s per isolate, and gets 503 while
   that refetch is running or has failed)
 - `iss` `accounts.google.com` or `https://accounts.google.com`
-- `aud` and `azp` equal to `GOOGLE_CLIENT_ID` (a service account can choose its
-  token's `aud`, not its `azp`)
+- `aud` equal to `GOOGLE_CLIENT_ID`, and `azp` equal to it or to one of the
+  comma-separated `GOOGLE_PRESENTERS` (native Android or iOS client IDs; unset by
+  default). A service account can choose its token's `aud`, not its `azp`. What
+  `azp` holds in real native tokens is not yet verified (#18).
 - `exp` not passed, and `iat` within 300 s of the server, either side
 - a non-empty `sub`
 

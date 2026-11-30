@@ -149,6 +149,7 @@ export async function fromPlay(body: Uint8Array, env: PlayEnv): Promise<200 | 40
 
 export interface GoogleEnv {
   GOOGLE_CLIENT_ID?: string;
+  GOOGLE_PRESENTERS?: string; // comma-separated: native app client IDs allowed as azp
   GOOGLE_BASE?: string; // tests only: replaces the Google origins
 }
 
@@ -203,7 +204,7 @@ export async function fromGoogle(token: unknown, env: GoogleEnv): Promise<{ sub:
     (iss === "https://accounts.google.com" || iss === "accounts.google.com") &&
     aud === env.GOOGLE_CLIENT_ID &&
     // A service account can mint a token with any aud, but its azp is its own ID.
-    azp === env.GOOGLE_CLIENT_ID &&
+    typeof azp === "string" && (azp === env.GOOGLE_CLIENT_ID || (env.GOOGLE_PRESENTERS ?? "").split(",").includes(azp)) &&
     typeof exp === "number" && exp > Date.now() / 1000 &&
     // Google's token lives about an hour; this is what limits a stolen one.
     typeof iat === "number" && fresh(iat);

@@ -68,6 +68,7 @@ const saKey = google && JSON.stringify({
 const stub = { tokenStatus: 200, decodes: 0, certsStatus: 200, certsCache: "no-store", certsAge: "0", certsBody: null, certsFetches: 0 };
 const CLIENT_ID = "test-client.apps.googleusercontent.com";
 const KID = "test-kid";
+const PRESENTER = "test-android.apps.googleusercontent.com";
 const validJwt = (jwt = "") => {
   const [header, claims, signature] = jwt.split(".");
   if (!signature || !verify("sha256", Buffer.from(`${header}.${claims}`), google.publicKey, Buffer.from(signature, "base64url"))) return false;
@@ -136,7 +137,8 @@ before(async () => {
     await new Promise((resolve) => googleStub.listen(0, "127.0.0.1", resolve)); // any free port
     const args = ["scripts/wrangler.mjs", "dev", "--port", "8787", "--var", "MASTER_KEY:test-only-key", "--var", `BUILD_KEYS:${JSON.stringify({ test: buildPublic })}`, "--persist-to", state,
       "--var", `ANDROID_APPS:${JSON.stringify({ [PACKAGE]: [CERT] })}`, "--var", `GOOGLE_SA_KEY:${saKey}`,
-      "--var", `GOOGLE_BASE:http://127.0.0.1:${googleStub.address().port}`, "--var", `GOOGLE_CLIENT_ID:${CLIENT_ID}`];
+      "--var", `GOOGLE_BASE:http://127.0.0.1:${googleStub.address().port}`, "--var", `GOOGLE_CLIENT_ID:${CLIENT_ID}`,
+      "--var", `GOOGLE_PRESENTERS:${PRESENTER},other-presenter.apps.googleusercontent.com`];
     server = spawn(process.execPath, args, {
       stdio: ["ignore", "ignore", "inherit"], // shows why it did not start
       detached: true,
@@ -381,6 +383,15 @@ test("bad google tokens are refused", { skip: !!remote }, async () => {
   };
   for (const [name, options] of Object.entries(cases))
     assert.equal((await postGoogle(idToken(options))).status, 401, name);
+});
+
+// A native sign-in may name the app's own client ID as azp. Not yet checked against real tokens (#18).
+test("a listed presenter registers to the same id as web", { skip: !!remote }, async () => {
+  const web = await googleClient({ claims: { sub: "presenter-user" } });
+  const mobile = await googleClient({ claims: { sub: "presenter-user", azp: PRESENTER } });
+  assert.equal(mobile.client_id, web.client_id);
+  for (const azp of ["unlisted.apps.googleusercontent.com", "", `${PRESENTER},x`])
+    assert.equal((await postGoogle(idToken({ claims: { azp } }))).status, 401, JSON.stringify(azp));
 });
 
 // Regression: anyone can mint a Google-signed token for any aud with a service account. Its azp and

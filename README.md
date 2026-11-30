@@ -147,7 +147,14 @@ Then give the Worker the client ID:
 npx wrangler secret put GOOGLE_CLIENT_ID
 ```
 
-Without it, Google sign-in is refused. The token also carries the player's name,
+Without it, Google sign-in is refused. Android and iOS apps whose ID token names
+their own client ID as `azp` need it listed (comma-separated):
+
+```sh
+npx wrangler secret put GOOGLE_PRESENTERS
+```
+
+Not yet checked against real native tokens. The token also carries the player's name,
 email and picture; the Worker neither stores nor logs them. Logs are filed under
 a stable pseudonymous ID, so publish a privacy policy and show players their
 `client_id` for erasure requests.
