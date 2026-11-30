@@ -1,18 +1,24 @@
-import { fromBuild, fromGoogle, fromPlay, hmacKey, LOCAL_HOSTS, newChallenge, toBase64Url, type GoogleEnv, type PlayEnv } from "./proof";
+import { fresh, fromBuild, fromGoogle, fromPlay, hmacKey, LOCAL_HOSTS, newChallenge, toBase64Url, type GoogleEnv, type PlayEnv } from "./proof";
+
+export { Room } from "./room";
 
 interface Env extends PlayEnv, GoogleEnv {
   BUCKET: R2Bucket;
   BUILD_KEYS?: string;
   REGISTER_LIMIT: RateLimit;
   UPLOAD_LIMIT: RateLimit;
+  ROOM_LIMIT: RateLimit;
+  POLL_LIMIT: RateLimit;
+  ROOMS: DurableObjectNamespace;
 }
 
 const MAX = 32 * 1024;
 const LOG_PATH = /^\/v1\/logs\/([\w-]{1,64})\/([\w-]{1,64})$/;
+const ROOM_PATH = /^\/v1\/rooms\/([\w-]{22,64})\/actions$/;
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, PUT, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-Signature, X-Build, X-Timestamp, X-Build-Signature",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-Signature, X-Client, X-Build, X-Timestamp, X-Build-Signature",
   "Access-Control-Max-Age": "86400",
 };
 const enc = new TextEncoder();
@@ -81,24 +87,26 @@ async function register(req: Request, env: Env): Promise<Response> {
   return Response.json({ client_id, key }, { headers: { "Cache-Control": "no-store" } });
 }
 
+async function signed(req: Request, env: Env, id: string, prefix: string, body: Uint8Array): Promise<boolean> {
+  const head = enc.encode(prefix);
+  const msg = new Uint8Array(head.length + body.byteLength);
+  msg.set(head);
+  msg.set(body, head.length);
+  try {
+    const sig = Uint8Array.from(atob(req.headers.get("x-signature") ?? ""), (c) => c.charCodeAt(0));
+    return await crypto.subtle.verify("HMAC", await hmacKey(await clientKey(env, id), "verify"), sig, msg);
+  } catch {
+    return false; // bad base64
+  }
+}
+
 async function upload(req: Request, env: Env, id: string, batch: string): Promise<Response> {
   if (Number(req.headers.get("content-length") ?? 0) > MAX) return reply(413, "too large"); // early reject only
   const body = await readBody(req);
   if (!body) return reply(413, "too large"); // the real check
   if (body.byteLength === 0) return reply(400, "empty");
 
-  const prefix = enc.encode(`${id}\n${batch}\n`);
-  const msg = new Uint8Array(prefix.length + body.byteLength);
-  msg.set(prefix);
-  msg.set(body, prefix.length);
-  let ok = false;
-  try {
-    const sig = Uint8Array.from(atob(req.headers.get("x-signature") ?? ""), (c) => c.charCodeAt(0));
-    ok = await crypto.subtle.verify("HMAC", await hmacKey(await clientKey(env, id), "verify"), sig, msg);
-  } catch {
-    // bad base64
-  }
-  if (!ok) return reply(401, "unauthorized");
+  if (!(await signed(req, env, id, `${id}\n${batch}\n`, body))) return reply(401, "unauthorized");
 
   // After the signature, so nobody else can use up this client's allowance.
   if (!(await env.UPLOAD_LIMIT.limit({ key: id })).success) return reply(429, "slow down");
@@ -108,6 +116,36 @@ async function upload(req: Request, env: Env, id: string, batch: string): Promis
   if (put) return reply(201);
   // Only report success if the object really exists, so a client never drops data.
   return reply((await env.BUCKET.head(key)) ? 200 : 500);
+}
+
+// The caller is X-Client. Its signature covers the operation and room, so it is no upload signature.
+async function room(req: Request, env: Env, name: string, url: URL): Promise<Response> {
+  const append = req.method === "POST";
+  let body: Uint8Array = new Uint8Array(0);
+  if (append) {
+    if (Number(req.headers.get("content-length") ?? 0) > MAX) return reply(413, "too large"); // early reject only
+    const read = await readBody(req);
+    if (!read) return reply(413, "too large");
+    body = read;
+  }
+  const after = url.searchParams.get("after") ?? "0";
+  if (!append && !/^\d{1,15}$/.test(after)) return reply(400, "bad after");
+
+  const client = req.headers.get("x-client") ?? "";
+  const ts = req.headers.get("x-timestamp") ?? "";
+  if (!/^[\w-]{1,64}$/.test(client) || !/^\d+$/.test(ts) || !fresh(Number(ts))) return reply(401, "unauthorized");
+  const prefix = `room:${append ? "append" : "read"}\n${name}\n${ts}\n`;
+  if (!(await signed(req, env, client, prefix, append ? body : enc.encode(after)))) return reply(401, "unauthorized");
+
+  if (!(await (append ? env.ROOM_LIMIT : env.POLL_LIMIT).limit({ key: client })).success) return reply(429, "slow down");
+
+  const stub = env.ROOMS.get(env.ROOMS.idFromName(name));
+  const res = await stub.fetch(append ? "https://room/" : `https://room/?after=${after}`, {
+    method: req.method,
+    headers: { "X-By": client },
+    body: append ? body.slice() : undefined,
+  });
+  return new Response(res.body, res); // headers of a stub response are immutable
 }
 
 async function handle(req: Request, env: Env): Promise<Response> {
@@ -121,6 +159,8 @@ async function handle(req: Request, env: Env): Promise<Response> {
   if (req.method === "POST" && pathname === "/v1/register") return register(req, env);
   const log = req.method === "PUT" && LOG_PATH.exec(pathname);
   if (log) return upload(req, env, log[1], log[2]);
+  const rooms = (req.method === "POST" || req.method === "GET") && ROOM_PATH.exec(pathname);
+  if (rooms) return room(req, env, rooms[1], new URL(req.url));
   return reply(404, "not found");
 }
 

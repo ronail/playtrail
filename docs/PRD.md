@@ -17,7 +17,8 @@ schemas, query engines and pricing tiers that a plain move record doesn't need.
 
 ## Goals
 
-1. Accept batches of actions from game clients.
+1. Accept batches of actions from game clients, and let turn-based games share an
+   ordered action list in a room.
 2. Store them append-only, with retries that don't duplicate a batch.
 3. Delete each batch 14 days after upload.
 4. Cost about $0 at low volume.
@@ -25,9 +26,10 @@ schemas, query engines and pricing tiers that a plain move record doesn't need.
 
 ## Non-goals
 
-Reading or querying through the API, event-level dedup, ordering guarantees,
-content validation, conflict resolution, game logic, real-time multiplayer,
-long-term storage.
+Reading or querying logs through the API, event-level dedup, content validation,
+game logic, push or real-time multiplayer, long-term storage. Rooms (below) are
+the exception for ordering and reading: the server numbers a room's actions and
+returns them, and rejects a stale submit; clients still validate moves.
 
 ## Assumptions
 
@@ -48,6 +50,8 @@ long-term storage.
 | F5 | Every batch is deleted by a storage rule 14 days after upload |
 | F6 | Released web exports can register and upload (CORS) |
 | F7 | Registration and uploads are rate limited |
+| F8 | A client can append an action to a room, submitting the last seq it saw: a stale one is refused, a retry does not append twice |
+| F9 | A client can fetch a room's actions in order, with the sender and time set by the server |
 | N1 | No long-lived secret is embedded in the distributed game |
 | N2 | The game stays fully playable when Playtrail is unreachable |
 | N3 | Runs within Cloudflare free tiers at the assumed volume |
@@ -76,6 +80,8 @@ long-term storage.
 - A browser export on another origin can register and upload.
 - The bucket has a 14-day expiry rule, and a test object is gone by day 16.
 - 1,000 batches a day (about 30k writes a month) stays within the free tiers.
+- Two clients submitting the same `after` get 201 and 409; resubmitting the same
+  action ID returns 200 with the same `seq`.
 
 ## Phases
 

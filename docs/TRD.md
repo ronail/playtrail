@@ -7,8 +7,10 @@ Security decisions are recorded in [adr/](adr/).
 
 ## Architecture
 
-One Cloudflare Worker (TypeScript, no dependencies in v1) and one R2 bucket. No
-database and no scheduled jobs. An R2 lifecycle rule handles retention.
+One Cloudflare Worker (TypeScript, no dependencies in v1), one R2 bucket and, for
+rooms, one SQLite-backed Durable Object per room ([src/room.ts](../src/room.ts)).
+No other database and no scheduled jobs. An R2 lifecycle rule handles retention
+of logs; rooms are not expired yet.
 
 ```
 game client ──PUT──▶ Worker ──put-if-absent──▶ R2 {client_id}/{batch_id}.ndjson
@@ -39,12 +41,30 @@ simple = { limit = 5, period = 60 }
 name = "UPLOAD_LIMIT"
 namespace_id = "1002"
 simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "ROOM_LIMIT"
+namespace_id = "1003"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "POLL_LIMIT"
+namespace_id = "1004"
+simple = { limit = 120, period = 60 }
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
 ```
 
-The two `limit` values above are defaults. Rate limit bindings are deploy-time
+The four `limit` values above are defaults. Rate limit bindings are deploy-time
 config, so a Worker variable cannot change them. Instead, `npm run deploy` and
 `npm run dev` go through [scripts/wrangler.mjs](../scripts/wrangler.mjs): if
-`REGISTER_LIMIT` or `UPLOAD_LIMIT` is set in the shell (CI passes the repository
+`REGISTER_LIMIT`, `UPLOAD_LIMIT`, `ROOM_LIMIT` or `POLL_LIMIT` is set in the shell (CI passes the repository
 variables of the same names), it writes `wrangler.limits.toml` with those limits
 and runs Wrangler with it. Unset or empty means the default. Anything but a
 positive whole number stops before Wrangler runs. `period` stays 60; Cloudflare
@@ -175,6 +195,51 @@ every retry.
 PUT rather than POST: the client names the resource, so no short-lived
 idempotency key store is needed.
 
+### Rooms
+
+`POST` and `GET /v1/rooms/{room}/actions`. The path is anchored:
+`^/v1/rooms/([\w-]{22,64})/actions$`; any other room ID is 404. The room ID is
+random and shared by link: there is no member list, and no state per client.
+A room exists from its first append. One Durable Object (named by the room ID)
+serves each room and stores the actions in SQLite.
+
+| Header | Value |
+|---|---|
+| `X-Client` | the caller's `client_id`; never read from the body or query |
+| `X-Timestamp` | Unix seconds, digits only, within 300 s of the server |
+| `X-Signature` | base64 HMAC-SHA256 with the client's key (as for uploads) |
+
+The signed text is `room:{op}\n{room}\n{timestamp}\n` plus, for `append`
+(`op`), the raw body, or for `read`, the `after` query value (`0` if absent). A
+`:` cannot appear in a client ID, so no room signature is valid for an upload
+and no upload signature for a room call. Order of checks: body size (413), then
+signature (401), then the rate limit (429), keyed by `X-Client`: `ROOM_LIMIT`
+for append, `POLL_LIMIT` for read.
+
+**Append** body, at most 32 KB (`readBody`):
+
+```json
+{"after": 0, "id": "<[\w-]{1,64}>", "public": <any JSON>}
+```
+
+| Response | Meaning |
+|---|---|
+| 201 `{"seq"}` | appended |
+| 200 `{"seq"}` | this client already landed this `id` (a retry), checked before `after` |
+| 409 `{"last"}` | `after` is not the room's last seq: fetch, then submit again |
+| 400 | bad body, or a field other than the three above |
+| 401 / 413 / 429 | as above |
+
+Stored per action: `{seq, by, at, id, public}`. `seq` is 1, 2, 3 …; `by` is
+`X-Client`; `at` is the server's ISO time. The client cannot set them (a body
+with `by` or `at` is 400). `(by, id)` is unique. The Durable Object handles one
+request at a time and reads the last seq and inserts without an `await` between,
+so two submits cannot take the same seq.
+
+**Read**: `GET ...?after=N` (digits, up to 15) returns
+`{"actions": [{seq, by, at, id, public}], "last": <room's last seq>}`, oldest
+first, at most 500 with `seq > N`. Clients poll.
+
 ### CORS
 
 `X-Signature` and `application/x-ndjson` trigger a preflight. Answer `OPTIONS`
@@ -182,8 +247,8 @@ with 204, and send these on **every** response, including errors:
 
 ```
 Access-Control-Allow-Origin: *
-Access-Control-Allow-Methods: POST, PUT, OPTIONS
-Access-Control-Allow-Headers: Content-Type, X-Signature, X-Build, X-Timestamp, X-Build-Signature
+Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS
+Access-Control-Allow-Headers: Content-Type, X-Signature, X-Client, X-Build, X-Timestamp, X-Build-Signature
 Access-Control-Max-Age: 86400
 ```
 
@@ -297,6 +362,7 @@ can register.
 | Mass registration | One ID per Google account; limit per IPv4 address or IPv6 /64, best effort | Many accounts give many IDs. The limit is weak (see Verification). A hard cap needs a WAF rule on a custom domain or a Durable Object |
 | Request flooding | Rate limits | Rejected requests still count toward the daily quota; unsigned uploads are not limited. Needs a WAF rule on a custom domain |
 | Compromised CI action or old version | Actions pinned to commits; preview URLs off | A malicious npm dev dependency could still reach the deploy token. `main` is only as safe as who can push to it |
+| Room ID guessed or leaked | 22+ random characters, signed requests, rate limits | Anyone with the ID and a registered key can read and append. A leaked link is not revocable. Rooms never expire yet, and a 32 KB cap per action is the only bound on size |
 | Hostile content | Readers parse defensively, escape on display and export | Relies on readers |
 | Personal data in logs | Don't enable request logging or store IPs | Players may be identifiable from content. A web player's logs are also linked to a pseudonymous ID for their Google account |
 
@@ -336,6 +402,9 @@ Checked 2026-11-24; recheck [Workers](https://developers.cloudflare.com/workers/
 and [R2](https://developers.cloudflare.com/r2/pricing/) pricing.
 
 - Workers Free: 100k requests/day, 10 ms CPU.
+- Durable Objects on the Free plan need SQLite-backed classes (`new_sqlite_classes`).
+  Free-plan limits and pricing for rooms have not been checked; see
+  [ADR-0007](adr/0007-rooms-on-durable-objects.md).
 - R2 free monthly: 10 GB, 1M Class A (writes and lists), 10M Class B, free egress.
 - 1,000 batches a day is about 30k writes a month and at most about 450 MB
   stored, so $0. Readers' list calls also count as Class A.
@@ -391,6 +460,8 @@ registration and uploads work, and signing in again gives the same `client_id`.
 
 Still to verify:
 
+- Rooms on a deployment: the Durable Object migration, the two new rate limits,
+  and the Durable Objects free-plan quotas. Rooms are tested only locally.
 - An overridden rate limit on a deployment. Overrides are tested only locally and
   with `wrangler deploy --dry-run`. Cloudflare documents no minimum or maximum
   for `limit`.

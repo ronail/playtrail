@@ -16,6 +16,8 @@ Cloudflare Workers + R2.
 GET  /v1/challenge                     → { challenge }   (Android)
 POST /v1/register + proof              → { client_id, key }
 PUT  /v1/logs/{client_id}/{batch_id}   → 201 stored | 200 already stored
+POST /v1/rooms/{room}/actions          → 201 {seq} | 200 {seq} retry | 409 {last}
+GET  /v1/rooms/{room}/actions?after=N  → { actions, last }
 ```
 
 - The body is NDJSON, one action per line, up to 32 KB.
@@ -118,9 +120,49 @@ console.log(res.status); // 201 stored, 200 already stored
 Keep the batch until you get 201 or 200. See the
 [status codes](docs/TRD.md#put-v1logsclient_idbatch_id) for the rest.
 
+### Rooms
+
+Turn-based games can use a room as a minimal multiplayer backend. The server
+numbers actions and rejects a stale submit; it does no game validation, so
+clients do. A room needs no setup: it exists from its first append, and its ID is
+a long random string you share by link (`[\w-]{22,64}`; a UUID works). Anyone who
+has the ID and a registered key can read and append, so keep it secret. Poll with
+`GET`, for example every 5 s. Rooms are not deleted yet.
+
+Every room request carries `X-Client` (your `client_id`), `X-Timestamp` (Unix
+seconds, within 300 s) and `X-Signature`, base64 HMAC-SHA256 with the decoded key
+over `room:append`, `room:read`, then `\n{room}\n{timestamp}\n` and the raw
+body (append) or the `after` value (read, `0` if absent). Continuing the client
+example above:
+
+```js
+const room = crypto.randomUUID(); // share it with the other players
+const signRoom = async (op, extra) => {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const mac = await crypto.subtle.sign("HMAC", hmacKey, enc.encode(`room:${op}\n${room}\n${ts}\n${extra}`));
+  return { "X-Client": client_id, "X-Timestamp": ts, "X-Signature": btoa(String.fromCharCode(...new Uint8Array(mac))) };
+};
+
+// after: the last seq you have seen (0 for none). id: yours, reused on every retry.
+const move = JSON.stringify({ after: 0, id: crypto.randomUUID(), public: { type: "play", tile: 17 } });
+const post = await fetch(`${base}/v1/rooms/${room}/actions`, { method: "POST", headers: await signRoom("append", move), body: move });
+console.log(post.status, await post.json()); // 201 { seq: 1 }
+
+const get = await fetch(`${base}/v1/rooms/${room}/actions?after=0`, { headers: await signRoom("read", "0") });
+console.log(await get.json()); // { actions: [{ seq: 1, by, at, id, public }], last: 1 }
+```
+
+- `by` (the signed-in client) and `at` (server time) are set by the server. A body
+  with any field other than `after`, `id` and `public` gets 400.
+- 409 `{ last }` means someone else took that seq: fetch, update and submit again.
+- Retrying the same `id` after 201 or a lost answer gets 200 with the same `seq`,
+  so a client can tell its own retry from a lost race.
+- A read returns at most 500 actions, oldest first; page with `after`.
+
 ## Deploy
 
-You need Node 22 or later and a Cloudflare account with R2 enabled.
+You need Node 22 or later and a Cloudflare account with R2 enabled. Rooms use
+Durable Objects, created by the first deploy.
 
 ```sh
 npm install
@@ -186,12 +228,13 @@ in the [TRD](docs/TRD.md#post-v1register).
 
 ### Rate limits
 
-Defaults are 5 registrations per IPv4 address or IPv6 /64 and 10 uploads per client, each per 60
-seconds. To change either, set `REGISTER_LIMIT` or `UPLOAD_LIMIT` (a positive
-whole number) in the shell that deploys:
+Defaults are 5 registrations per IPv4 address or IPv6 /64, 10 uploads, 60 room
+appends and 120 room reads per client, each per 60 seconds. To change any, set
+`REGISTER_LIMIT`, `UPLOAD_LIMIT`, `ROOM_LIMIT` or `POLL_LIMIT` (a positive whole
+number) in the shell that deploys:
 
 ```sh
-REGISTER_LIMIT=20 UPLOAD_LIMIT=60 npm run deploy
+REGISTER_LIMIT=20 UPLOAD_LIMIT=60 ROOM_LIMIT=120 npm run deploy
 ```
 
 The limits are fixed at deploy time, so setting them as Worker variables does
