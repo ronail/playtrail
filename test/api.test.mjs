@@ -646,6 +646,8 @@ test("bad room bodies are refused, and by and at cannot be set", async () => {
 });
 
 // Visibility. a is the owner of a hidden action; b and c are other clients.
+// A deployment is slower, and its 429 retries wait 5 s: a 1 s claim window would pass before the next read.
+const CLAIM_WAIT = remote ? 20 : 1;
 const hidden = (id, after, extra = {}) => ({ ...act(id, after), private: { hand: [1, 2] }, visible_to: [a.client_id], ...extra });
 const seqOf = async (client, room, n) => (await (await readRoom(client, room)).json()).actions.find((x) => x.seq === n);
 
@@ -690,11 +692,11 @@ test("retry and stale responses never carry private data", async () => {
 
 test("claim: private is released after the wait, only to release.to, and only if the owner stays quiet", async () => {
   const room = await newRoom();
-  const release = { to: [b.client_id], after: 1 };
+  const release = { to: [b.client_id], after: CLAIM_WAIT };
   await append(a, room, hidden("h1", 0, { release })); // 1
   assert.equal((await append(b, room, { ...act("c1", 1), claim: 1 })).status, 201); // 2
   assert.ok(!("private" in (await seqOf(b, room, 1))), "claim before the wait");
-  await sleep(1200);
+  await sleep(CLAIM_WAIT * 1000 + 200);
   assert.deepEqual((await seqOf(b, room, 1)).private, { hand: [1, 2] }, "claim after the wait");
   assert.deepEqual((await seqOf(b, room, 1)).private, { hand: [1, 2] }, "and it stays");
 
@@ -703,18 +705,18 @@ test("claim: private is released after the wait, only to release.to, and only if
   await append(a, room2, hidden("h1", 0, { release }));
   await append(b, room2, { ...act("c1", 1), claim: 1 });
   await append(a, room2, act("o1", 2));
-  await sleep(1200);
+  await sleep(CLAIM_WAIT * 1000 + 200);
   assert.ok(!("private" in (await seqOf(b, room2, 1))), "owner acted");
   // A later claim, with a quiet owner, works.
   await append(b, room2, { ...act("c2", 3), claim: 1 });
-  await sleep(1200);
+  await sleep(CLAIM_WAIT * 1000 + 200);
   assert.ok("private" in (await seqOf(b, room2, 1)), "a later claim");
 
   // c is not in release.to; it holds no claim either way.
   const room3 = await newRoom();
   await append(a, room3, hidden("h1", 0, { release }));
   await append(c, room3, { ...act("c1", 1), claim: 1 });
-  await sleep(1200);
+  await sleep(CLAIM_WAIT * 1000 + 200);
   assert.ok(!("private" in (await seqOf(c, room3, 1))), "not in release.to");
   assert.ok(!("private" in (await seqOf(b, room3, 1))), "no claim");
 });
@@ -824,11 +826,11 @@ test("shuffle order is random and fills a whole deck", async () => {
 
 test("a seat's release works with claim", async () => {
   const room = await newRoom();
-  const release = { to: [b.client_id], after: 1 };
+  const release = { to: [b.client_id], after: CLAIM_WAIT };
   assert.equal((await shuffle(a, room, "h", { ids: [1, 2, 3], seats: [{ user: a.client_id, count: 2, release }] })).status, 201);
   assert.ok(!("private" in (await seqOf(b, room, 1))));
   await append(b, room, { ...act("c1", 2), claim: 1 });
-  await sleep(1200);
+  await sleep(CLAIM_WAIT * 1000 + 200);
   assert.equal((await seqOf(b, room, 1)).private.ids.length, 2);
 });
 
