@@ -16,6 +16,7 @@ Cloudflare Workers + R2.
 GET  /v1/challenge                     → { challenge }   (Android)
 POST /v1/register + proof              → { client_id, key }
 PUT  /v1/logs/{client_id}/{batch_id}   → 201 stored | 200 already stored
+POST /v1/rooms                         → 201 { room }
 POST /v1/rooms/{room}/actions          → 201 {seq} | 200 {seq} retry | 409 {last}
 POST /v1/rooms/{room}/hands/{hand}/shuffle → 201 {seqs} | 409 already shuffled
 GET  /v1/rooms/{room}/actions?after=N  → { actions, last }
