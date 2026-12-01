@@ -27,11 +27,3 @@ simple = { limit = 60, period = 60 }
 name = "POLL_LIMIT"
 namespace_id = "1004"
 simple = { limit = 120, period = 60 }
-
-[[durable_objects.bindings]]
-name = "ROOMS"
-class_name = "Room"
-
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["Room"]

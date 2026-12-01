@@ -1,6 +1,6 @@
 import { fresh, fromBuild, fromGoogle, fromPlay, hmacKey, LOCAL_HOSTS, newChallenge, toBase64Url, type GoogleEnv, type PlayEnv } from "./proof";
 
-export { Room } from "./room";
+import { appendAction, readActions } from "./room";
 
 interface Env extends PlayEnv, GoogleEnv {
   BUCKET: R2Bucket;
@@ -9,7 +9,6 @@ interface Env extends PlayEnv, GoogleEnv {
   UPLOAD_LIMIT: RateLimit;
   ROOM_LIMIT: RateLimit;
   POLL_LIMIT: RateLimit;
-  ROOMS: DurableObjectNamespace;
 }
 
 const MAX = 32 * 1024;
@@ -156,13 +155,8 @@ async function room(req: Request, env: Env, name: string, url: URL): Promise<Res
 
   if (!(await (append ? env.ROOM_LIMIT : env.POLL_LIMIT).limit({ key: client })).success) return reply(429, "slow down");
 
-  const stub = env.ROOMS.get(env.ROOMS.idFromName(name));
-  const res = await stub.fetch(append ? "https://room/" : `https://room/?after=${after}`, {
-    method: req.method,
-    headers: { "X-By": client },
-    body: append ? body.slice() : undefined,
-  });
-  return new Response(res.body, res); // headers of a stub response are immutable
+  if (append) return appendAction(env.BUCKET, name, client, new TextDecoder().decode(body));
+  return readActions(env.BUCKET, name, Number(after));
 }
 
 async function handle(req: Request, env: Env): Promise<Response> {
