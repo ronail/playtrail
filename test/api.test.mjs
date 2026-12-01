@@ -14,8 +14,8 @@ const base = remote?.replace(/\/$/, "") ?? "http://localhost:8787";
 const wrangler = "node_modules/.bin/wrangler";
 const CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "POST, PUT, OPTIONS",
-  "access-control-allow-headers": "Content-Type, X-Signature, X-Build, X-Timestamp, X-Build-Signature",
+  "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
+  "access-control-allow-headers": "Content-Type, X-Signature, X-Client, X-Build, X-Timestamp, X-Build-Signature",
   "access-control-max-age": "86400",
 };
 // Fresh local state per run: rate limit counts and objects would otherwise carry over.
@@ -24,6 +24,8 @@ const state = remote ? undefined : mkdtempSync(join(tmpdir(), "playtrail-"));
 const limits = {
   register: Number(process.env.REGISTER_LIMIT || 5),
   upload: Number(process.env.UPLOAD_LIMIT || 10),
+  room: Number(process.env.ROOM_LIMIT || 60),
+  poll: Number(process.env.POLL_LIMIT || 120),
 };
 let server, a, b;
 let ips = 0;
@@ -507,6 +509,186 @@ test("cors", async () => {
   assertCors(denied);
 });
 
+// Rooms. signature/key: as for put. A room needs no setup: it exists from its first append.
+const roomSign = (key, op, room, ts, extra) =>
+  createHmac("sha256", Buffer.from(key, "base64")).update(`room:${op}\n${room}\n${ts}\n`).update(extra).digest("base64");
+const roomHeaders = (client, op, room, extra, { ts = now(), key = client.key, signature, as = client.client_id } = {}) => ({
+  ...(as === null ? {} : { "x-client": as }),
+  "x-timestamp": String(ts),
+  ...(signature === null ? {} : { "x-signature": signature ?? roomSign(key, op, room, ts, extra) }),
+});
+const roomUrl = (room) => `${base}/v1/rooms/${room}/actions`;
+const append = (client, room, body, options = {}) => {
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  return retry(() => fetch(roomUrl(room), { method: "POST", headers: roomHeaders(client, "append", room, text, options), body: text }));
+};
+const readRoom = (client, room, after = 0, options = {}) =>
+  retry(() => fetch(`${roomUrl(room)}?after=${after}`, { headers: roomHeaders(client, "read", room, String(after), options) }));
+// Rooms are issued by the server.
+const newRoom = async () => {
+  const res = await fetch(`${base}/v1/rooms`, { method: "POST" });
+  assert.equal(res.status, 201);
+  return (await res.json()).room;
+};
+const act = (id, after, data = { move: id }) => ({ after, id, public: data });
+
+test("room actions are numbered, retries and stale submits are told apart", async () => {
+  const room = await newRoom();
+  const first = await append(a, room, act("m1", 0));
+  assert.equal(first.status, 201);
+  assert.deepEqual(await first.json(), { seq: 1 });
+  assertCors(first);
+  const second = await append(b, room, act("m2", 1));
+  assert.equal(second.status, 201);
+  assert.deepEqual(await second.json(), { seq: 2 });
+  // A retry lands on its own seq, even though `after` is stale by now.
+  const retried = await append(a, room, act("m1", 0));
+  assert.equal(retried.status, 200);
+  assert.deepEqual(await retried.json(), { seq: 1 });
+  // Another client may reuse an action ID.
+  assert.equal((await append(a, room, act("m2", 2))).status, 201);
+  const stale = await append(b, room, act("m3", 1));
+  assert.equal(stale.status, 409);
+  assert.deepEqual(await stale.json(), { last: 3 });
+  assert.equal((await append(b, room, act("m4", 4))).status, 409, "after a seq that does not exist");
+  assert.equal((await readRoom(a, room)).status, 200);
+  assert.equal((await append(a, room, act("m5", 3))).status, 201);
+});
+
+// One turn, many takers: exactly one wins, whatever the arrival order.
+test("parallel submits on the same seq: one lands, the rest are stale", async () => {
+  const room = await newRoom();
+  const results = await Promise.all([1, 2, 3, 4].map((n) => append(n % 2 ? a : b, room, act(`p${n}`, 0))));
+  assert.deepEqual(results.map((res) => res.status).sort(), [201, 409, 409, 409]);
+});
+
+// The Worker sets X-By itself; a client cannot speak for someone else.
+test("an X-By header from the client is ignored", async () => {
+  const room = await newRoom();
+  const text = JSON.stringify(act("s1", 0));
+  const res = await retry(() => fetch(roomUrl(room), { method: "POST", headers: { ...roomHeaders(a, "append", room, text), "x-by": b.client_id }, body: text }));
+  assert.equal(res.status, 201);
+  assert.equal((await (await readRoom(a, room)).json()).actions[0].by, a.client_id);
+});
+
+test("room read returns actions oldest first, with by and at set by the server", async () => {
+  const room = await newRoom();
+  const before = Date.now() - 1000;
+  await append(a, room, act("x1", 0, { n: 1 }));
+  await append(b, room, act("x2", 1, [2, "two", null]));
+  const res = await readRoom(b, room);
+  assert.equal(res.status, 200);
+  assertCors(res);
+  const { actions, last } = await res.json();
+  assert.equal(last, 2);
+  assert.deepEqual(actions.map(({ at, ...rest }) => rest), [
+    { seq: 1, by: a.client_id, id: "x1", public: { n: 1 } },
+    { seq: 2, by: b.client_id, id: "x2", public: [2, "two", null] },
+  ]);
+  for (const { at } of actions) assert.ok(Date.parse(at) >= before && Date.parse(at) <= Date.now() + 1000, at);
+  assert.deepEqual((await (await readRoom(a, room, 1)).json()).actions.map((x) => x.seq), [2]);
+  assert.deepEqual(await (await readRoom(a, room, 2)).json(), { actions: [], last: 2 });
+  assert.deepEqual(await (await readRoom(a, await newRoom())).json(), { actions: [], last: 0 }, "an empty room");
+});
+
+test("bad room bodies are refused, and by and at cannot be set", async () => {
+  const room = await newRoom();
+  const cases = {
+    "client-supplied by": { ...act("y", 0), by: b.client_id },
+    "client-supplied at": { ...act("y", 0), at: "2020-01-01T00:00:00Z" },
+    "client-supplied seq": { ...act("y", 0), seq: 9 },
+    "unknown field": { ...act("y", 0), visible_to: [] },
+    "no after": { id: "y", public: 1 },
+    "negative after": act("y", -1),
+    "fractional after": act("y", 0.5),
+    "string after": act("y", "0"),
+    "no id": { after: 0, public: 1 },
+    "bad id": act("a b", 0),
+    "long id": act("y".repeat(65), 0),
+    "no public": { after: 0, id: "y" },
+    "array": [],
+    "null": null,
+    "not JSON": "nonsense",
+  };
+  for (const [name, body] of Object.entries(cases)) assert.equal((await append(a, room, body)).status, 400, name);
+  assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
+  assert.equal((await readRoom(a, room, "x")).status, 400, "bad after");
+  assert.equal((await append(a, room, act("y", 0, null))).status, 201, "null is any JSON");
+});
+
+test("room calls need a valid signature", async () => {
+  const room = await newRoom();
+  const text = JSON.stringify(act("s1", 0));
+  const send = (headers, body = text) => fetch(roomUrl(room), { method: "POST", headers, body });
+  const good = roomHeaders(a, "append", room, text);
+  const cases = {
+    "wrong signature": { ...good, "x-signature": Buffer.alloc(32).toString("base64") },
+    "non-base64 signature": { ...good, "x-signature": "!!not base64!!" },
+    "no signature": roomHeaders(a, "append", room, text, { signature: null }),
+    "no client": roomHeaders(a, "append", room, text, { as: null }),
+    "other client's key": roomHeaders(a, "append", room, text, { key: b.key }),
+    "someone else's id": { ...good, "x-client": b.client_id },
+    "old timestamp": roomHeaders(a, "append", room, text, { ts: now() - 301 }),
+    "future timestamp": roomHeaders(a, "append", room, text, { ts: now() + 302 }),
+    "timestamp not a number": { ...good, "x-timestamp": "abc" },
+    "signed for another room": roomHeaders(a, "append", await newRoom(), text),
+    "signed for a read": roomHeaders(a, "read", room, text),
+    "signed for another timestamp": { ...good, "x-timestamp": String(now() - 1) },
+    "upload signature": { ...roomHeaders(a, "append", room, text, { signature: sign(a.key, a.client_id, room, text) }) },
+  };
+  for (const [name, headers] of Object.entries(cases)) {
+    const res = await send(headers);
+    assert.equal(res.status, 401, name);
+    assertCors(res);
+  }
+  assert.equal((await send(good, text.replace("s1", "s2"))).status, 401, "altered body");
+  const readHeaders = roomHeaders(a, "read", room, "0");
+  assert.equal((await fetch(`${roomUrl(room)}?after=1`, { headers: readHeaders })).status, 401, "altered after");
+  assert.equal((await fetch(roomUrl(room), { headers: readHeaders })).status, 200, "a missing after is 0");
+  assert.equal((await fetch(roomUrl(room), { headers: roomHeaders(a, "read", room, "0", { signature: sign(a.key, a.client_id, room, "0") }) })).status, 401, "upload signature on a read");
+  assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
+});
+
+test("only server-issued room ids are rooms", async () => {
+  const room = await newRoom();
+  assert.match(room, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}_[\w-]{22}$/);
+  assert.notEqual(await newRoom(), room);
+  const uuid = room.slice(0, 36), mac = room.slice(37);
+  const forged = [`${randomUUID()}_${mac}`, `${uuid}_${"A".repeat(22)}`, `${uuid}_${mac.slice(0, 21)}`, "a".repeat(22), uuid];
+  for (const name of forged) {
+    const res = await readRoom(a, name);
+    assert.equal(res.status, 404, name);
+    assertCors(res);
+  }
+  assert.equal((await readRoom(a, room)).status, 200);
+  assert.equal((await fetch(roomUrl(room), { method: "PUT" })).status, 404);
+  const issued = await fetch(`${base}/v1/rooms`, { method: "POST" });
+  assert.equal(issued.headers.get("cache-control"), "no-store");
+  assertCors(issued);
+});
+
+test("room body size limit", async () => {
+  const room = await newRoom();
+  const fits = JSON.stringify(act("big", 0, "x".repeat(32768 - 40)));
+  assert.ok(fits.length <= 32768);
+  assert.equal((await append(a, room, fits)).status, 201);
+  const big = JSON.stringify(act("big2", 1, "x".repeat(32768)));
+  assert.equal((await append(a, room, big)).status, 413);
+  const streamed = await fetch(roomUrl(room), {
+    method: "POST",
+    headers: roomHeaders(a, "append", room, big),
+    body: new Blob([big]).stream(),
+    duplex: "half",
+  });
+  assert.equal(streamed.status, 413);
+});
+
+test("cors preflight allows GET and X-Client", async () => {
+  const res = await fetch(roomUrl(randomUUID()), { method: "OPTIONS" });
+  assert.equal(res.status, 204);
+  assertCors(res);
+});
+
 test("an invalid limit override stops before wrangler runs", () => {
   const env = { ...process.env, REGISTER_LIMIT: "", UPLOAD_LIMIT: "abc" };
   const run = spawnSync(process.execPath, ["scripts/wrangler.mjs", "deploy", "--dry-run"], { env, encoding: "utf8" });
@@ -551,6 +733,30 @@ test("register limit covers a whole IPv6 /64", { skip: !!remote }, async () => {
 test("register is rate limited for google sign-in too", { skip: !!remote }, async () => {
   const token = idToken();
   await assertLimit(limits.register, 200, () => postGoogle(token, { ip: "198.51.100.2" }));
+});
+
+test("room appends and reads are rate limited separately", { skip: !!remote }, async () => {
+  const client = await register();
+  // A new room each time, so every request that is allowed is a 201.
+  await assertLimit(limits.room, 201, async () => {
+    const room = await newRoom();
+    const body = JSON.stringify(act("r", 0));
+    return fetch(roomUrl(room), { method: "POST", headers: roomHeaders(client, "append", room, body), body });
+  });
+  // The refused append did not touch the poll allowance.
+  await assertLimit(limits.poll, 200, async () => {
+    const room = await newRoom();
+    return fetch(roomUrl(room), { headers: roomHeaders(client, "read", room, "0") });
+  });
+});
+
+test("bad room signatures do not use up a client's allowance", { skip: !!remote }, async () => {
+  const client = await register();
+  const room = await newRoom();
+  const bad = { ...roomHeaders(client, "append", room, "{}", { signature: Buffer.alloc(32).toString("base64") }) };
+  for (let i = 0; i < limits.room + 2; i++)
+    assert.equal((await fetch(roomUrl(room), { method: "POST", headers: bad, body: "{}" })).status, 401);
+  assert.equal((await append(client, room, act("z", 0))).status, 201);
 });
 
 test("bad signatures do not use up a client's upload allowance", { skip: !!remote }, async () => {

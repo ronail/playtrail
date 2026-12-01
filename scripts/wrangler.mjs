@@ -1,4 +1,4 @@
-// `wrangler dev|deploy` with rate limits overridden by REGISTER_LIMIT / UPLOAD_LIMIT.
+// `wrangler dev|deploy` with rate limits overridden by REGISTER_LIMIT / UPLOAD_LIMIT / ROOM_LIMIT / POLL_LIMIT.
 // Rate limit bindings are deploy-time config, so a Worker env var cannot change them.
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -13,7 +13,7 @@ const fail = (message) => {
 const args = process.argv.slice(2);
 let config = readFileSync(path("wrangler.toml"), "utf8");
 let overridden = false;
-for (const name of ["REGISTER_LIMIT", "UPLOAD_LIMIT"]) {
+for (const name of ["REGISTER_LIMIT", "UPLOAD_LIMIT", "ROOM_LIMIT", "POLL_LIMIT"]) {
   const value = process.env[name];
   if (!value) continue; // an unset GitHub variable arrives as ""
   if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value)))
