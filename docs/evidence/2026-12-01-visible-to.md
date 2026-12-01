@@ -68,3 +68,23 @@ ok 51 - junk kids refetch once per cooldown
 # todo 0
 # duration_ms 48224.145208
 ```
+
+## After merging claude/room-actions (rooms on R2)
+
+#15 was re-implemented on the R2 functions (ADR-0007). The column upgrade above no longer
+applies: there are no columns. A claim is checked with `head` of the claimed key. Same
+method as above: temporary copy of the test file on port 18787, local only.
+
+```
+$ npm run check
+> tsc --noEmit
+
+$ node --test api18787.test.mjs
+# tests 51
+# suites 0
+# pass 51
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+```

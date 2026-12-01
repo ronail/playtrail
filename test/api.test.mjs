@@ -765,6 +765,8 @@ test("shuffle deals ids to seats, with private cards and verifiable public hashe
   const view = async (client) => (await (await readRoom(client, room)).json()).actions;
   const [mine, theirs, cs, pub] = await view(a);
   assert.deepEqual(pub.public.ids, ids);
+  assert.deepEqual(pub.public.deals, [1, 2, 3], "the public action lists the deal seqs");
+  assert.deepEqual(pub.public.deals.map((s) => [mine, theirs, cs][s - 1].public.seat), [0, 1, 2]);
   assert.equal(pub.by, a.client_id);
   assert.deepEqual(mine.public, { type: "shuffle-deal", hand: "h1", seat: 0 });
   assert.equal(mine.private.ids.length, 5);

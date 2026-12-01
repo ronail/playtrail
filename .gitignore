@@ -4,3 +4,4 @@ wrangler.limits.toml
 .dev.vars
 .superpowers
 wrangler.test.toml
+.DS_Store

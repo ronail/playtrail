@@ -1,6 +1,6 @@
 import { fresh, fromBuild, fromGoogle, fromPlay, hmacKey, LOCAL_HOSTS, newChallenge, toBase64Url, type GoogleEnv, type PlayEnv } from "./proof";
 
-export { Room } from "./room";
+import { appendAction, readActions, shuffle } from "./room";
 
 interface Env extends PlayEnv, GoogleEnv {
   BUCKET: R2Bucket;
@@ -9,7 +9,6 @@ interface Env extends PlayEnv, GoogleEnv {
   UPLOAD_LIMIT: RateLimit;
   ROOM_LIMIT: RateLimit;
   POLL_LIMIT: RateLimit;
-  ROOMS: DurableObjectNamespace;
   FLAGS?: R2Bucket; // optional public bucket for polling flags (#19)
 }
 
@@ -159,13 +158,13 @@ async function room(req: Request, env: Env, name: string, url: URL, hand?: strin
 
   if (!(await (append ? env.ROOM_LIMIT : env.POLL_LIMIT).limit({ key: client })).success) return reply(429, "slow down");
 
-  const stub = env.ROOMS.get(env.ROOMS.idFromName(name));
-  const res = await stub.fetch(hand ? `https://room/shuffle/${hand}` : append ? "https://room/" : `https://room/?after=${after}`, {
-    method: req.method,
-    headers: { "X-By": client },
-    body: append ? body.slice() : undefined,
-  });
-  if (!env.FLAGS || res.status !== (append ? 201 : 200)) return new Response(res.body, res); // stub headers are immutable
+  const text = new TextDecoder().decode(body);
+  const res = hand
+    ? await shuffle(env.BUCKET, name, client, hand, text)
+    : append
+      ? await appendAction(env.BUCKET, name, client, text)
+      : await readActions(env.BUCKET, name, Number(after), client);
+  if (!env.FLAGS || res.status !== (append ? 201 : 200)) return res;
 
   // Polling flag: an unguessable public object holding only the room's latest seq. Members learn
   // its name from a read. Best effort: a failed write never fails the append.
