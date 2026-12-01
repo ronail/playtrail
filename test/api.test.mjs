@@ -622,7 +622,7 @@ const hidden = (id, after, extra = {}) => ({ ...act(id, after), private: { hand:
 const seqOf = async (client, room, n) => (await (await readRoom(client, room)).json()).actions.find((x) => x.seq === n);
 
 test("private actions: the owner sees them, others get them stripped without a seq gap", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   assert.equal((await append(a, room, hidden("h1", 0, { release: { to: [b.client_id], after: 5 } }))).status, 201);
   assert.equal((await append(b, room, act("p1", 1, { x: 1 }))).status, 201);
   const mine = (await (await readRoom(a, room)).json()).actions;
@@ -641,7 +641,7 @@ test("private actions: the owner sees them, others get them stripped without a s
 });
 
 test("the caller cannot claim to be someone else for visibility", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   await append(a, room, hidden("h1", 0));
   const res = await retry(() => fetch(`${roomUrl(room)}?after=0&client=${a.client_id}&by=${a.client_id}`, {
     headers: { ...roomHeaders(b, "read", room, "0"), "x-by": a.client_id },
@@ -652,7 +652,7 @@ test("the caller cannot claim to be someone else for visibility", async () => {
 });
 
 test("retry and stale responses never carry private data", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   assert.equal((await append(a, room, hidden("r1", 0))).status, 201);
   const retried = await append(a, room, hidden("r1", 0));
   assert.deepEqual(await retried.json(), { seq: 1 });
@@ -661,7 +661,7 @@ test("retry and stale responses never carry private data", async () => {
 });
 
 test("claim: private is released after the wait, only to release.to, and only if the owner stays quiet", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   const release = { to: [b.client_id], after: 1 };
   await append(a, room, hidden("h1", 0, { release })); // 1
   assert.equal((await append(b, room, { ...act("c1", 1), claim: 1 })).status, 201); // 2
@@ -671,7 +671,7 @@ test("claim: private is released after the wait, only to release.to, and only if
   assert.deepEqual((await seqOf(b, room, 1)).private, { hand: [1, 2] }, "and it stays");
 
   // The owner acts inside the window: false alarm.
-  const room2 = randomUUID();
+  const room2 = await newRoom();
   await append(a, room2, hidden("h1", 0, { release }));
   await append(b, room2, { ...act("c1", 1), claim: 1 });
   await append(a, room2, act("o1", 2));
@@ -683,7 +683,7 @@ test("claim: private is released after the wait, only to release.to, and only if
   assert.ok("private" in (await seqOf(b, room2, 1)), "a later claim");
 
   // c is not in release.to; it holds no claim either way.
-  const room3 = randomUUID();
+  const room3 = await newRoom();
   await append(a, room3, hidden("h1", 0, { release }));
   await append(c, room3, { ...act("c1", 1), claim: 1 });
   await sleep(1200);
@@ -692,7 +692,7 @@ test("claim: private is released after the wait, only to release.to, and only if
 });
 
 test("bad visibility fields are refused", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   await append(a, room, act("w", 0));
   const rel = { to: [b.client_id], after: 5 };
   const cases = {
