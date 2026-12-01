@@ -18,7 +18,7 @@ The work is serial: each issue builds on the previous branch. Never merge, becau
 
 - **Room access:** the server issues room IDs (`POST /v1/rooms`): UUIDv4 + `_` + a 22-character MAC under `MASTER_KEY`, shared by link. Any other ID gets 404. (Changed after review: originally any `[\w-]{22,64}` the client chose.) No member list and no stored per-client state.
 - **Transport:** polling. **Creation:** a room exists from its first append.
-- **Storage:** one SQLite-backed Durable Object per room (`ROOMS`, class `Room`), with a `[[migrations]]` entry using `new_sqlite_classes`.
+- **Storage:** one R2 object per action in `BUCKET`, key `rooms/{room}/a/{seq:012}`, written with `If-None-Match: *` (a Durable Object was dropped: weak consistency suffices; see ADR-0007). Appends are not atomic across keys.
 - **Auth for every room call (#15: read authentication):**
   - Headers: `X-Client: <client_id>`, `X-Timestamp: <unix s>`, `X-Signature: base64 HMAC-SHA256`.
   - The key is the client's existing key.

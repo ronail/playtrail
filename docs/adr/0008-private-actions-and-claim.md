@@ -15,7 +15,7 @@ that player disappears (issue #15).
 - `release {to, after}` lets a listed client claim the private part: it appends
   `claim: <seq>`, and `after` seconds later gets it, unless anyone in
   `visible_to` appended in between. Release is permanent.
-- The server's clock decides (`at_ms` stored beside the ISO `at`). No timers or alarms:
+- The server's clock decides (`at_ms` stored in the action beside the ISO `at`, not returned). No timers or alarms:
   the rule is evaluated on every read.
 
 ## Consequences
@@ -23,7 +23,8 @@ that player disappears (issue #15).
 - The server and its storage see every `private`. This is visibility between
   clients, not encryption.
 - A slow owner can lose the secret to someone in `release.to`. Accepted.
-- Rooms made before this change get the new columns added when their Durable
-  Object starts (`ALTER TABLE`). The upgrade is checked by reading the code only.
+- Rooms are R2 objects (ADR-0007), so there is no schema to upgrade. A read
+  evaluates release only for hidden actions addressed to the caller, scanning at
+  most 500 actions past each. Past that, no release (fails closed): the window must be seen to end.
 - A claim's window starts at the claim's `seq`, not its time, so an owner action
   in the same millisecond still counts.
