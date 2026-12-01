@@ -198,8 +198,12 @@ idempotency key store is needed.
 ### Rooms
 
 `POST` and `GET /v1/rooms/{room}/actions`. The path is anchored:
-`^/v1/rooms/([\w-]{22,64})/actions$`; any other room ID is 404. The room ID is
-random and shared by link: there is no member list, and no state per client.
+`^/v1/rooms/([0-9a-f-]{36}_[\w-]{22})/actions$`, and the MAC must match
+(compared in constant time); any other room ID is 404. `POST /v1/rooms` issues
+one: `crypto.randomUUID()`, `_`, then the first 22 base64url characters of
+`HMAC-SHA256(MASTER_KEY, "room\n" + uuid)` (`Cache-Control: no-store`, no
+signature, no limit: it costs one HMAC and stores nothing). Shared by link:
+there is no member list, and no state per client.
 A room exists from its first append. One Durable Object (named by the room ID)
 serves each room and stores the actions in SQLite.
 
@@ -422,7 +426,7 @@ can register.
 | Mass registration | One ID per Google account; limit per IPv4 address or IPv6 /64, best effort | Many accounts give many IDs. The limit is weak (see Verification). A hard cap needs a WAF rule on a custom domain or a Durable Object |
 | Request flooding | Rate limits | Rejected requests still count toward the daily quota; unsigned uploads are not limited. Needs a WAF rule on a custom domain |
 | Compromised CI action or old version | Actions pinned to commits; preview URLs off | A malicious npm dev dependency could still reach the deploy token. `main` is only as safe as who can push to it |
-| Room ID guessed or leaked | 22+ random characters, signed requests, rate limits | Anyone with the ID and a registered key can read and append. A leaked link is not revocable. Rooms never expire yet, and a 32 KB cap per action is the only bound on size |
+| Room ID guessed or leaked | Server-issued UUIDv4 with a MAC, signed requests, rate limits | Anyone with the ID and a registered key can read and append. A leaked link is not revocable. Rooms never expire yet, and a 32 KB cap per action is the only bound on size |
 | Hostile content | Readers parse defensively, escape on display and export | Relies on readers |
 | Personal data in logs | Don't enable request logging or store IPs | Players may be identifiable from content. A web player's logs are also linked to a pseudonymous ID for their Google account |
 

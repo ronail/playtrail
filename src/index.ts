@@ -14,8 +14,10 @@ interface Env extends PlayEnv, GoogleEnv {
 
 const MAX = 32 * 1024;
 const LOG_PATH = /^\/v1\/logs\/([\w-]{1,64})\/([\w-]{1,64})$/;
-const ROOM_PATH = /^\/v1\/rooms\/([\w-]{22,64})\/actions$/;
-const SHUFFLE_PATH = /^\/v1\/rooms\/([\w-]{22,64})\/hands\/([\w-]{1,64})\/shuffle$/;
+// A room ID is a UUIDv4 plus a MAC under MASTER_KEY: only IDs this server issued are rooms,
+// so no client can pick a guessable one, and nothing is stored.
+const ROOM_PATH = /^\/v1\/rooms\/([0-9a-f-]{36}_[\w-]{22})\/actions$/;
+const SHUFFLE_PATH = /^\/v1\/rooms\/([0-9a-f-]{36}_[\w-]{22})\/hands\/([\w-]{1,64})\/shuffle$/;
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
@@ -119,9 +121,24 @@ async function upload(req: Request, env: Env, id: string, batch: string): Promis
   return reply((await env.BUCKET.head(key)) ? 200 : 500);
 }
 
+const roomMac = async (env: Env, uuid: string) => toBase64Url(await masterMac(env, `room\n${uuid}`)).slice(0, 22);
+const newRoom = async (env: Env) => {
+  const uuid = crypto.randomUUID();
+  return Response.json({ room: `${uuid}_${await roomMac(env, uuid)}` }, { status: 201, headers: { "Cache-Control": "no-store" } });
+};
+async function issued(env: Env, name: string): Promise<boolean> {
+  const uuid = name.slice(0, 36), mac = name.slice(37); // the MAC may contain "_" itself
+  const expected = await roomMac(env, uuid);
+  // Constant time: compare MACs of both, not the strings.
+  const key = await hmacKey(crypto.getRandomValues(new Uint8Array(32)), "sign");
+  const [x, y] = await Promise.all([mac, expected].map((t) => crypto.subtle.sign("HMAC", key, enc.encode(t))));
+  return new Uint8Array(x).every((byte, i) => byte === new Uint8Array(y)[i]);
+}
+
 // The caller is X-Client. Its signature covers the operation and room, so it is no upload signature.
 // A shuffle (hand set) is a POST signed over `room/hand`, so it cannot be replayed on another hand.
 async function room(req: Request, env: Env, name: string, url: URL, hand?: string): Promise<Response> {
+  if (!(await issued(env, name))) return reply(404, "not found");
   const append = req.method === "POST";
   let body: Uint8Array = new Uint8Array(0);
   if (append) {
@@ -159,6 +176,7 @@ async function handle(req: Request, env: Env): Promise<Response> {
   if (req.method === "GET" && pathname === "/v1/challenge")
     return Response.json({ challenge: await newChallenge(env.MASTER_KEY) }, { headers: { "Cache-Control": "no-store" } });
   if (req.method === "POST" && pathname === "/v1/register") return register(req, env);
+  if (req.method === "POST" && pathname === "/v1/rooms") return newRoom(env);
   const log = req.method === "PUT" && LOG_PATH.exec(pathname);
   if (log) return upload(req, env, log[1], log[2]);
   const rooms = (req.method === "POST" || req.method === "GET") && ROOM_PATH.exec(pathname);
