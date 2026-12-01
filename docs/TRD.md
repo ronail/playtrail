@@ -283,6 +283,50 @@ owner who is slow, or offline for `after` seconds, loses the secret to anyone in
 `release.to` who claims; after release it cannot be taken back. Actions are
 compared by the server's clock only.
 
+**Shuffle**: `POST /v1/rooms/{room}/hands/{hand}/shuffle` (`hand` is `[\w-]{1,64}`;
+path regex `^/v1/rooms/([\w-]{22,64})/hands/([\w-]{1,64})/shuffle$`). Signed
+text is `room:shuffle\n{room}/{hand}\n{timestamp}\n` plus the raw body, so a
+signature is good for one hand only. Same order of checks as an append, with
+`ROOM_LIMIT`. Body, at most 32 KB:
+
+```json
+{"ids": [<1..1000 unique strings or safe integers>],
+ "seats": [{"user": "<id>", "count": 1, "to": ["<id>", ...], "release": {"to": [...], "after": 5}}]}
+```
+
+1 to 16 seats; `to` is 1 to 16 IDs (default `[user]`); `release` is as for an
+append; the counts sum to at most `ids.length`; other fields are 400. 201
+`{"seqs": [...]}` (one per seat in order, then the public action; not necessarily consecutive), 409 when this
+room already shuffled this `hand` (by anyone), 400 for a bad body.
+
+The Worker shuffles (Fisher-Yates, `crypto.getRandomValues` with
+rejection sampling, so no modulo bias), then deals `count` ids to each seat in
+order. Each dealt id gets 16 random bytes as a salt (base64url, no padding). Its
+hash is `base64url(SHA-256(UTF-8(JSON.stringify([id, salt]))))`, `id` being the
+value as `JSON.stringify` renders it after parsing (`1.0` hashes as `1`). Weak
+consistency (ADR-0009): the Worker first puts the marker `rooms/{room}/hands/{hand}`
+with `If-None-Match: *`; if it exists, 409, so a hand is dealt at most once even
+under parallel requests. It then appends the actions one at a time, each at the next free seq
+(probed forward from the room's last seq, put-if-absent, forward again on a
+conflict), so other actions may fall between them. Appended
+actions (`by` = caller, ID `shuffle:{hand}:{i}` and `shuffle:{hand}`, which a
+client's ID cannot match because of `:`):
+
+- per seat `i`: `public {type: "shuffle-deal", hand, seat: i}`, `private {ids, salts}`,
+  `visible_to` = `to`, and the seat's `release`;
+- last, public `{type: "shuffle", hand, ids, seats: [{user, count, to, release, hashes}], deals: [seq, ...]}`
+  with each seat's `hashes` sorted, so they don't show which card is which, and
+  `deals` the seqs of the seat actions, in seat order, because they need not be adjacent.
+
+If the Worker dies mid-deal, the hand stays marked with some seat actions and no
+public action (or part of it); that hand cannot be retried, and a client treats it as
+a deal it rejects and re-deals under a new hand ID. A client that later sees `ids`
+and `salts` checks them against the hashes. Whoever the shuffle is private to
+learns them; the server sees all of them, as for any `private`.
+
+Cost on R2: one Class A put for the marker, one per action (seats + 1), plus the
+heads that find the last seq (a miss is billed too).
+
 Cost on R2: a claim append adds one `head` of the claimed key (it must exist and
 be at most `after`). A read evaluates release only for a hidden action whose
 `release.to` has the caller; that needs the actions after it, taken from the read

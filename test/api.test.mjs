@@ -719,6 +719,138 @@ test("bad visibility fields are refused", async () => {
   assert.equal((await append(a, room, { ...act("ok", 1), claim: 1 })).status, 201);
 });
 
+// Shuffles. The signed room segment is `room/hand`.
+const shuffle = (client, room, hand, body, options = {}) => {
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  return retry(() =>
+    fetch(`${base}/v1/rooms/${room}/hands/${hand}/shuffle`, { method: "POST", headers: roomHeaders(client, "shuffle", `${room}/${hand}`, text, options), body: text }),
+  );
+};
+const b64url = (buf) => buf.toString("base64url");
+
+test("parallel shuffles of one hand: one deals, the other is refused", async () => {
+  const room = await newRoom();
+  const body = { ids: [1, 2, 3, 4], seats: [{ user: a.client_id, count: 2 }] };
+  const results = await Promise.all([shuffle(a, room, "p", body), shuffle(b, room, "p", body)]);
+  assert.deepEqual(results.map((res) => res.status).sort(), [201, 409]);
+  assertCors(results.find((res) => res.status === 409));
+  assert.equal((await (await readRoom(a, room)).json()).actions.length, 2, "one deal and one public record");
+});
+
+test("shuffle deals ids to seats, with private cards and verifiable public hashes", async () => {
+  const room = await newRoom();
+  const ids = Array.from({ length: 20 }, (_, i) => (i % 2 ? i : `c${i}`));
+  const seats = [{ user: a.client_id, count: 5 }, { user: b.client_id, count: 3, to: [b.client_id, c.client_id] }, { user: c.client_id, count: 1 }];
+  const res = await shuffle(a, room, "h1", { ids, seats });
+  assert.equal(res.status, 201);
+  assertCors(res);
+  assert.deepEqual(await res.json(), { seqs: [1, 2, 3, 4] });
+  const view = async (client) => (await (await readRoom(client, room)).json()).actions;
+  const [mine, theirs, cs, pub] = await view(a);
+  assert.deepEqual(pub.public.ids, ids);
+  assert.deepEqual(pub.public.deals, [1, 2, 3], "the public action lists the deal seqs");
+  assert.deepEqual(pub.public.deals.map((s) => [mine, theirs, cs][s - 1].public.seat), [0, 1, 2]);
+  assert.equal(pub.by, a.client_id);
+  assert.deepEqual(mine.public, { type: "shuffle-deal", hand: "h1", seat: 0 });
+  assert.equal(mine.private.ids.length, 5);
+  assert.ok(!("private" in theirs) && !("private" in cs), "other seats are stripped for the dealer");
+  assert.deepEqual(theirs.visible_to, [b.client_id, c.client_id]);
+  const bv = await view(b);
+  const cv = await view(c);
+  assert.ok(!("private" in bv[0]) && !("private" in bv[2]));
+  assert.equal(bv[1].private.ids.length, 3);
+  assert.equal(cv[1].private.ids.length, 3, "c is in to");
+  assert.equal(cv[2].private.ids.length, 1);
+  // Every dealt id is from the request, once.
+  const dealt = [mine, bv[1], cv[2]].flatMap((x) => x.private.ids);
+  assert.equal(new Set(dealt.map((x) => JSON.stringify(x))).size, 9);
+  for (const id of dealt) assert.ok(ids.some((x) => x === id));
+  // A client checks each hash against the revealed id and salt.
+  for (const [i, x] of [mine, bv[1], cv[2]].entries()) {
+    const want = x.private.ids.map((id, k) => b64url(createHash("sha256").update(JSON.stringify([id, x.private.salts[k]])).digest()));
+    assert.equal(Buffer.from(x.private.salts[0], "base64url").length, 16);
+    const got = pub.public.seats[i].hashes;
+    assert.deepEqual(got, [...got].sort(), "sorted");
+    assert.deepEqual(got, [...want].sort());
+  }
+  assert.deepEqual(pub.public.seats.map((x) => [x.user, x.count, x.to]), [
+    [a.client_id, 5, [a.client_id]], [b.client_id, 3, [b.client_id, c.client_id]], [c.client_id, 1, [c.client_id]],
+  ]);
+  assert.equal((await shuffle(b, room, "h1", { ids, seats })).status, 409, "same hand twice, even by another client");
+  assert.equal((await shuffle(a, room, "h2", { ids, seats })).status, 201, "another hand");
+  assert.equal((await (await readRoom(a, room)).json()).last, 8);
+});
+
+test("shuffle order is random and fills a whole deck", async () => {
+  const ids = Array.from({ length: 52 }, (_, i) => i);
+  const seat = [{ user: a.client_id, count: 52 }];
+  const deal = async () => {
+    const room = await newRoom();
+    await shuffle(a, room, "h", { ids, seats: seat });
+    return (await (await readRoom(a, room)).json()).actions[0].private.ids;
+  };
+  const [x, y] = [await deal(), await deal()];
+  assert.deepEqual([...x].sort((p, q) => p - q), ids);
+  assert.notDeepEqual(x, y);
+});
+
+test("a seat's release works with claim", async () => {
+  const room = await newRoom();
+  const release = { to: [b.client_id], after: 1 };
+  assert.equal((await shuffle(a, room, "h", { ids: [1, 2, 3], seats: [{ user: a.client_id, count: 2, release }] })).status, 201);
+  assert.ok(!("private" in (await seqOf(b, room, 1))));
+  await append(b, room, { ...act("c1", 2), claim: 1 });
+  await sleep(1200);
+  assert.equal((await seqOf(b, room, 1)).private.ids.length, 2);
+});
+
+test("bad shuffle bodies are refused", async () => {
+  const room = await newRoom();
+  const seat = { user: a.client_id, count: 1 };
+  const rel = { to: [b.client_id], after: 5 };
+  const cases = {
+    "dupe ids": { ids: [1, 1], seats: [seat] },
+    "dupe string among mixed": { ids: ["1", 1, "1"], seats: [seat] },
+    "bad id type": { ids: [1.5], seats: [seat] },
+    "object id": { ids: [{}], seats: [seat] },
+    "too many ids": { ids: Array.from({ length: 1001 }, (_, i) => i), seats: [seat] },
+    "counts too big": { ids: [1, 2], seats: [{ ...seat, count: 2 }, seat] },
+    "count 0": { ids: [1], seats: [{ ...seat, count: 0 }] },
+    "bad user": { ids: [1], seats: [{ ...seat, user: "a b" }] },
+    "no user": { ids: [1], seats: [{ count: 1 }] },
+    "no seats": { ids: [1], seats: [] },
+    "too many seats": { ids: Array.from({ length: 17 }, (_, i) => i), seats: Array.from({ length: 17 }, () => seat) },
+    "empty to": { ids: [1], seats: [{ ...seat, to: [] }] },
+    "to too long": { ids: [1], seats: [{ ...seat, to: Array.from({ length: 17 }, (_, i) => `u${i}`) }] },
+    "bad release": { ids: [1], seats: [{ ...seat, release: { ...rel, after: 0 } }] },
+    "seat extra field": { ids: [1], seats: [{ ...seat, x: 1 }] },
+    "extra field": { ids: [1], seats: [seat], after: 0 },
+    "no ids": { seats: [seat] },
+    "not JSON": "nonsense",
+  };
+  for (const [name, body] of Object.entries(cases)) assert.equal((await shuffle(a, room, "h", body)).status, 400, name);
+  assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
+  assert.equal((await shuffle(a, room, "h", { ids: ["1", 1], seats: [seat] })).status, 201, "1 and \"1\" differ");
+});
+
+test("shuffle needs a signature for this room and hand", async () => {
+  const room = await newRoom();
+  const text = JSON.stringify({ ids: [1], seats: [{ user: a.client_id, count: 1 }] });
+  const cases = {
+    "other hand": roomHeaders(a, "shuffle", `${room}/other`, text),
+    "room only": roomHeaders(a, "shuffle", room, text),
+    "append signature": roomHeaders(a, "append", room, text),
+    "other client's key": roomHeaders(a, "shuffle", `${room}/h`, text, { key: b.key }),
+    "no signature": roomHeaders(a, "shuffle", `${room}/h`, text, { signature: null }),
+  };
+  for (const [name, headers] of Object.entries(cases)) {
+    const res = await retry(() => fetch(`${base}/v1/rooms/${room}/hands/h/shuffle`, { method: "POST", headers, body: text }));
+    assert.equal(res.status, 401, name);
+  }
+  assert.equal((await retry(() => fetch(`${base}/v1/rooms/${room}/hands/${"h".repeat(65)}/shuffle`, { method: "POST", headers: roomHeaders(a, "shuffle", `${room}/h`, text), body: text }))).status, 404);
+  assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
+});
+
 test("room calls need a valid signature", async () => {
   const room = await newRoom();
   const text = JSON.stringify(act("s1", 0));

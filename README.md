@@ -18,6 +18,7 @@ POST /v1/register + proof              → { client_id, key }
 PUT  /v1/logs/{client_id}/{batch_id}   → 201 stored | 200 already stored
 POST /v1/rooms                         → 201 { room }
 POST /v1/rooms/{room}/actions          → 201 {seq} | 200 {seq} retry | 409 {last}
+POST /v1/rooms/{room}/hands/{hand}/shuffle → 201 {seqs} | 409 already shuffled
 GET  /v1/rooms/{room}/actions?after=N  → { actions, last }
 ```
 
@@ -139,9 +140,9 @@ example above:
 
 ```js
 const { room } = await (await fetch(`${base}/v1/rooms`, { method: "POST" })).json(); // share it with the other players
-const signRoom = async (op, extra) => {
+const signRoom = async (op, extra, scope = room) => {
   const ts = String(Math.floor(Date.now() / 1000));
-  const mac = await crypto.subtle.sign("HMAC", hmacKey, enc.encode(`room:${op}\n${room}\n${ts}\n${extra}`));
+  const mac = await crypto.subtle.sign("HMAC", hmacKey, enc.encode(`room:${op}\n${scope}\n${ts}\n${extra}`));
   return { "X-Client": client_id, "X-Timestamp": ts, "X-Signature": btoa(String.fromCharCode(...new Uint8Array(mac))) };
 };
 
@@ -157,6 +158,29 @@ console.log(await get.json()); // { actions: [{ seq: 1, by, at, id, public }], l
 - `by` (the signed-in client) and `at` (server time) are set by the server. A body
   with any field other than `after`, `id`, `public`, `private`, `visible_to`,
   `release` and `claim` gets 400.
+- A hand can be shuffled and dealt once per room by the server, which picks the
+  random order, so no client can choose it. Sign `room:shuffle\n{room}/{hand}\n{timestamp}\n` plus the body:
+
+  ```js
+  const body = JSON.stringify({ ids: [1, 2, 3, "queen"], seats: [{ user: client_id, count: 2 }, { user: other_id, count: 1 }] });
+  // sign with `${room}/h1` as the room part, i.e. room:shuffle\n{room}/h1\n{ts}\n{body}
+  const res = await fetch(`${base}/v1/rooms/${room}/hands/h1/shuffle`, { method: "POST", headers: await signRoom("shuffle", body, `${room}/h1`), body });
+  console.log(res.status, await res.json()); // 201 { seqs: [1, 2, 3] }; a second shuffle of h1 is 409
+  ```
+
+  Each seat gets a private action only its `to` (default: `user`) can read, with
+  `{ ids, salts }`; the last action is public and has each seat's `hashes`, sorted, and `deals`, the seqs of the seat actions (other actions can fall between them). Not atomic: if the server dies mid-deal the hand is used up but partly dealt; re-deal with a new hand ID, as for a deal you reject.
+  To check a seat once its ids and salts are revealed:
+
+  ```js
+  const hash = async (id, salt) =>
+    btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(JSON.stringify([id, salt]))))))
+      .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); // base64url
+  const ok = (await Promise.all(ids.map((id, i) => hash(id, salts[i])))).every((h) => seat.hashes.includes(h));
+  ```
+
+  A seat can have a `release` (as for an append) so another player can claim its cards.
+
 - 409 `{ last }` means someone else took that seq: fetch, update and submit again.
 - Retrying the same `id` after 201 or a lost answer gets 200 with the same `seq`,
   so a client can tell its own retry from a lost race.

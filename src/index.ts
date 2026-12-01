@@ -1,6 +1,6 @@
 import { fresh, fromBuild, fromGoogle, fromPlay, hmacKey, LOCAL_HOSTS, newChallenge, toBase64Url, type GoogleEnv, type PlayEnv } from "./proof";
 
-import { appendAction, readActions } from "./room";
+import { appendAction, readActions, shuffle } from "./room";
 
 interface Env extends PlayEnv, GoogleEnv {
   BUCKET: R2Bucket;
@@ -16,6 +16,7 @@ const LOG_PATH = /^\/v1\/logs\/([\w-]{1,64})\/([\w-]{1,64})$/;
 // A room ID is a UUIDv4 plus a MAC under MASTER_KEY: only IDs this server issued are rooms,
 // so no client can pick a guessable one, and nothing is stored.
 const ROOM_PATH = /^\/v1\/rooms\/([0-9a-f-]{36}_[\w-]{22})\/actions$/;
+const SHUFFLE_PATH = /^\/v1\/rooms\/([0-9a-f-]{36}_[\w-]{22})\/hands\/([\w-]{1,64})\/shuffle$/;
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
@@ -134,7 +135,8 @@ async function issued(env: Env, name: string): Promise<boolean> {
 }
 
 // The caller is X-Client. Its signature covers the operation and room, so it is no upload signature.
-async function room(req: Request, env: Env, name: string, url: URL): Promise<Response> {
+// A shuffle (hand set) is a POST signed over `room/hand`, so it cannot be replayed on another hand.
+async function room(req: Request, env: Env, name: string, url: URL, hand?: string): Promise<Response> {
   if (!(await issued(env, name))) return reply(404, "not found");
   const append = req.method === "POST";
   let body: Uint8Array = new Uint8Array(0);
@@ -150,11 +152,12 @@ async function room(req: Request, env: Env, name: string, url: URL): Promise<Res
   const client = req.headers.get("x-client") ?? "";
   const ts = req.headers.get("x-timestamp") ?? "";
   if (!/^[\w-]{1,64}$/.test(client) || !/^\d+$/.test(ts) || !fresh(Number(ts))) return reply(401, "unauthorized");
-  const prefix = `room:${append ? "append" : "read"}\n${name}\n${ts}\n`;
+  const prefix = `room:${hand ? "shuffle" : append ? "append" : "read"}\n${hand ? `${name}/${hand}` : name}\n${ts}\n`;
   if (!(await signed(req, env, client, prefix, append ? body : enc.encode(after)))) return reply(401, "unauthorized");
 
   if (!(await (append ? env.ROOM_LIMIT : env.POLL_LIMIT).limit({ key: client })).success) return reply(429, "slow down");
 
+  if (hand) return shuffle(env.BUCKET, name, client, hand, new TextDecoder().decode(body));
   if (append) return appendAction(env.BUCKET, name, client, new TextDecoder().decode(body));
   return readActions(env.BUCKET, name, Number(after), client);
 }
@@ -173,6 +176,8 @@ async function handle(req: Request, env: Env): Promise<Response> {
   if (log) return upload(req, env, log[1], log[2]);
   const rooms = (req.method === "POST" || req.method === "GET") && ROOM_PATH.exec(pathname);
   if (rooms) return room(req, env, rooms[1], new URL(req.url));
+  const shuffle = req.method === "POST" && SHUFFLE_PATH.exec(pathname);
+  if (shuffle) return room(req, env, shuffle[1], new URL(req.url), shuffle[2]);
   return reply(404, "not found");
 }
 

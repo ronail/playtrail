@@ -1,4 +1,7 @@
+import { toBase64Url } from "./proof";
+
 const ID = /^[\w-]{1,64}$/;
+
 const MAX_BATCH = 32;
 const CAP = 500;
 const ids = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 16 && v.every((x) => typeof x === "string" && ID.test(x));
@@ -8,6 +11,19 @@ const ids = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 16 &&
 // UUIDs or 43-character base64url strings, never "rooms", and nobody holds a key for another ID.
 // Only the Worker calls these, after checking the signature; `by` is the verified caller.
 const key = (room: string, seq: number) => `rooms/${room}/a/${String(seq).padStart(12, "0")}`;
+
+// Same checks as an append's release.
+const releaseOk = (r: any) =>
+  !!r && typeof r === "object" && Object.keys(r).length === 2 && ids(r.to) && Number.isSafeInteger(r.after) && r.after >= 1 && r.after <= 3600;
+
+// Uniform in [0, n): reject the tail of the range that would bias a modulo.
+function below(n: number): number {
+  const limit = 2 ** 32 - (2 ** 32 % n);
+  const x = new Uint32Array(1);
+  do crypto.getRandomValues(x);
+  while (x[0] >= limit);
+  return x[0] % n;
+}
 
 type Release = { to: string[]; after: number };
 // `at_ms` is stored for the release rule and never returned. `visible_to` is stored only when non-empty.
@@ -137,4 +153,84 @@ export async function appendAction(bucket: R2Bucket, room: string, by: string, t
   const taken = await (await bucket.get(key(room, seq)))?.json<Action>();
   if (taken?.by === by && taken.id === id) return Response.json({ seq });
   return stale(seq);
+}
+
+// POST /rooms/<room>/hands/<hand>/shuffle. `by` is the verified caller.
+// ponytail: no atomicity (ADR-0009). A marker object is put first, so a hand is dealt at most once. The
+// deal actions are then appended one by one at the next free seq, so other actions may interleave (the
+// public action lists the deals' seqs in `deals`). If the Worker dies mid-deal the hand stays marked
+// with a partial deal, and clients re-deal with a new hand ID, as they must for a deal they reject.
+export async function shuffle(bucket: R2Bucket, room: string, by: string, hand: string, text: string): Promise<Response> {
+  const bad = () => new Response("bad body", { status: 400 });
+  let b: any;
+  try {
+    b = JSON.parse(text);
+  } catch {
+    return bad();
+  }
+  if (!b || typeof b !== "object" || Object.keys(b).length !== 2 || !Array.isArray(b.ids) || !Array.isArray(b.seats)) return bad();
+  const all: (string | number)[] = b.ids;
+  if (all.length > 1000 || b.seats.length < 1 || b.seats.length > 16) return bad();
+  if (!all.every((x) => typeof x === "string" || Number.isSafeInteger(x)) || new Set(all.map((x) => JSON.stringify(x))).size !== all.length) return bad();
+  let total = 0;
+  const seats: { user: string; count: number; to: string[]; release?: Release }[] = [];
+  for (const s of b.seats) {
+    if (!s || typeof s !== "object" || Array.isArray(s)) return bad();
+    const { user, count, to = [user], release, ...rest } = s;
+    if (
+      Object.keys(rest).length || typeof user !== "string" || !ID.test(user) || !Number.isSafeInteger(count) || count < 1 ||
+      !ids(to) || !to.length || (release !== undefined && !releaseOk(release))
+    )
+      return bad();
+    total += count;
+    seats.push({ user, count, to, release });
+  }
+  if (total > all.length) return bad();
+
+  // Once per hand: whoever puts the marker deals.
+  const marker = await bucket.put(`rooms/${room}/hands/${hand}`, by, { onlyIf: new Headers({ "If-None-Match": "*" }) });
+  if (!marker) return new Response("already shuffled", { status: 409 });
+
+  const deck = [...all];
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = below(i + 1);
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  let at = 0;
+  const dealt = await Promise.all(
+    seats.map(async (s) => {
+      const mine = deck.slice(at, (at += s.count));
+      const salts = mine.map(() => toBase64Url(crypto.getRandomValues(new Uint8Array(16))));
+      const hashes = await Promise.all(
+        mine.map(async (id, i) => toBase64Url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([id, salts[i]]))))),
+      );
+      return { ids: mine, salts, hashes: hashes.sort() };
+    }),
+  );
+
+  // Put-if-absent at the next free seq, moving forward on a conflict.
+  let seq = await lastFrom(bucket, room, 0);
+  const now = new Date();
+  const append = async (id: string, pub: unknown, priv?: unknown, vt?: string[], release?: Release): Promise<number> => {
+    for (;;) {
+      seq++;
+      const action: Action = {
+        seq, by, id, at: now.toISOString(), at_ms: now.getTime(), public: pub,
+        ...(priv !== undefined && { private: priv }), ...(vt?.length && { visible_to: vt }), ...(release && { release }),
+      };
+      if (await bucket.put(key(room, seq), JSON.stringify(action), { onlyIf: new Headers({ "If-None-Match": "*" }) })) return seq;
+    }
+  };
+  // `:` is not allowed in a client's action ID, so these cannot collide with or be squatted by one.
+  const deals: number[] = [];
+  for (const [i, s] of seats.entries())
+    deals.push(await append(`shuffle:${hand}:${i}`, { type: "shuffle-deal", hand, seat: i }, { ids: dealt[i].ids, salts: dealt[i].salts }, s.to, s.release));
+  const last = await append(`shuffle:${hand}`, {
+    type: "shuffle",
+    hand,
+    ids: all,
+    seats: seats.map((s, i) => ({ user: s.user, count: s.count, to: s.to, release: s.release, hashes: dealt[i].hashes })),
+    deals,
+  });
+  return Response.json({ seqs: [...deals, last] }, { status: 201 });
 }
