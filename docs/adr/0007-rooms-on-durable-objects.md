@@ -14,7 +14,11 @@ objects are not appended to and nothing numbers them.
 - One SQLite-backed Durable Object per room (`ROOMS`, class `Room`) numbers actions
   with `seq`, refuses a stale `after` (409) and stores `(by, id)` uniquely so a
   retry returns the same `seq`.
-- The room ID is long and random (`[\w-]{22,64}`), shared by link. There is no
+- The server issues room IDs (`POST /v1/rooms`): a UUIDv4 (122 random bits; not
+  v7, whose timestamp would cut randomness and reveal when the room was made)
+  plus `_` and the first 22 base64url characters of
+  `HMAC-SHA256(MASTER_KEY, "room\n" + uuid)`. Any other ID is 404, so a client
+  cannot pick a guessable one, and nothing is stored. Shared by link. There is no
   member list and no per-client state; anyone with the ID and a registered key
   can read and append.
 - Clients poll with `GET`. No WebSocket or push.
