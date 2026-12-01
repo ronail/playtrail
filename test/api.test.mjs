@@ -3,7 +3,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,8 +123,8 @@ const put = (client, body, { batch = randomUUID(), key = client.key, signature, 
   return wait ? retry(send) : send();
 };
 
-const readObject = (path) =>
-  execFileSync(wrangler, ["r2", "object", "get", `playtrail-logs/${path}`, "--pipe", ...(remote ? ["--remote"] : ["--local", "--persist-to", state])], {
+const readObject = (path, bucket = "playtrail-logs") =>
+  execFileSync(wrangler, ["r2", "object", "get", `${bucket}/${path}`, "--pipe", ...(remote ? ["--remote"] : ["--local", "--persist-to", state])], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -136,7 +136,9 @@ const assertCors = (res) => {
 before(async () => {
   if (!remote) {
     await new Promise((resolve) => googleStub.listen(0, "127.0.0.1", resolve)); // any free port
-    const args = ["scripts/wrangler.mjs", "dev", "--port", "8787", "--var", "MASTER_KEY:test-only-key", "--var", `BUILD_KEYS:${JSON.stringify({ test: buildPublic })}`, "--persist-to", state,
+    // Local runs bind the optional polling flag bucket (#19). Next to wrangler.toml: its paths are relative.
+    writeFileSync("wrangler.test.toml", readFileSync("wrangler.toml", "utf8") + '\n[[r2_buckets]]\nbinding = "FLAGS"\nbucket_name = "playtrail-flags"\n');
+    const args = ["scripts/wrangler.mjs", "dev", "--port", "8787", "--var", "MASTER_KEY:test-only-key", "--var", `BUILD_KEYS:${JSON.stringify({ test: buildPublic })}`, "--persist-to", state, "--config", "wrangler.test.toml",
       "--var", `ANDROID_APPS:${JSON.stringify({ [PACKAGE]: [CERT] })}`, "--var", `GOOGLE_SA_KEY:${saKey}`,
       "--var", `GOOGLE_BASE:http://127.0.0.1:${googleStub.address().port}`, "--var", `GOOGLE_CLIENT_ID:${CLIENT_ID}`];
     server = spawn(process.execPath, args, {
@@ -159,6 +161,7 @@ after(() => {
   if (server && server.exitCode === null) process.kill(-server.pid);
   googleStub.close();
   if (state) rmSync(state, { recursive: true, force: true });
+  if (!remote) rmSync("wrangler.test.toml", { force: true });
 });
 
 // The response carries the key, so nothing may keep a copy.
@@ -525,6 +528,8 @@ const append = (client, room, body, options = {}) => {
 };
 const readRoom = (client, room, after = 0, options = {}) =>
   retry(() => fetch(`${roomUrl(room)}?after=${after}`, { headers: roomHeaders(client, "read", room, String(after), options) }));
+// A read without the polling flag name, which depends on the deployment (#19).
+const roomState = ({ flag, ...rest }) => rest;
 // Rooms are issued by the server.
 const newRoom = async () => {
   const res = await fetch(`${base}/v1/rooms`, { method: "POST" });
@@ -572,6 +577,18 @@ test("an X-By header from the client is ignored", async () => {
   assert.equal((await (await readRoom(a, room)).json()).actions[0].by, a.client_id);
 });
 
+// Local only: the deployment has no flag bucket yet.
+test("appends and shuffles move the room's polling flag", { skip: !!remote }, async () => {
+  const room = await newRoom();
+  await append(a, room, act("f1", 0));
+  const { flag } = await (await readRoom(b, room)).json();
+  assert.match(flag, /^[\w-]{43}\.json$/);
+  assert.deepEqual(JSON.parse(readObject(flag, "playtrail-flags")), { seq: 1 });
+  await shuffle(a, room, "fh", { ids: [1, 2], seats: [{ user: a.client_id, count: 1 }] });
+  assert.deepEqual(JSON.parse(readObject(flag, "playtrail-flags")), { seq: 3 }, "the flag holds no action data");
+  assert.notEqual((await (await readRoom(a, await newRoom())).json()).flag, flag, "one flag per room");
+});
+
 test("room read returns actions oldest first, with by and at set by the server", async () => {
   const room = await newRoom();
   const before = Date.now() - 1000;
@@ -588,8 +605,8 @@ test("room read returns actions oldest first, with by and at set by the server",
   ]);
   for (const { at } of actions) assert.ok(Date.parse(at) >= before && Date.parse(at) <= Date.now() + 1000, at);
   assert.deepEqual((await (await readRoom(a, room, 1)).json()).actions.map((x) => x.seq), [2]);
-  assert.deepEqual(await (await readRoom(a, room, 2)).json(), { actions: [], last: 2 });
-  assert.deepEqual(await (await readRoom(a, await newRoom())).json(), { actions: [], last: 0 }, "an empty room");
+  assert.deepEqual(roomState(await (await readRoom(a, room, 2)).json()), { actions: [], last: 2 });
+  assert.deepEqual(roomState(await (await readRoom(a, await newRoom())).json()), { actions: [], last: 0 }, "an empty room");
 });
 
 test("bad room bodies are refused, and by and at cannot be set", async () => {
@@ -612,7 +629,7 @@ test("bad room bodies are refused, and by and at cannot be set", async () => {
     "not JSON": "nonsense",
   };
   for (const [name, body] of Object.entries(cases)) assert.equal((await append(a, room, body)).status, 400, name);
-  assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
+  assert.deepEqual(roomState(await (await readRoom(a, room)).json()), { actions: [], last: 0 }, "nothing was stored");
   assert.equal((await readRoom(a, room, "x")).status, 400, "bad after");
   assert.equal((await append(a, room, act("y", 0, null))).status, 201, "null is any JSON");
 });
@@ -829,7 +846,7 @@ test("bad shuffle bodies are refused", async () => {
     "not JSON": "nonsense",
   };
   for (const [name, body] of Object.entries(cases)) assert.equal((await shuffle(a, room, "h", body)).status, 400, name);
-  assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
+  assert.deepEqual(roomState(await (await readRoom(a, room)).json()), { actions: [], last: 0 }, "nothing was stored");
   assert.equal((await shuffle(a, room, "h", { ids: ["1", 1], seats: [seat] })).status, 201, "1 and \"1\" differ");
 });
 
@@ -848,7 +865,7 @@ test("shuffle needs a signature for this room and hand", async () => {
     assert.equal(res.status, 401, name);
   }
   assert.equal((await retry(() => fetch(`${base}/v1/rooms/${room}/hands/${"h".repeat(65)}/shuffle`, { method: "POST", headers: roomHeaders(a, "shuffle", `${room}/h`, text), body: text }))).status, 404);
-  assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
+  assert.deepEqual(roomState(await (await readRoom(a, room)).json()), { actions: [], last: 0 }, "nothing was stored");
 });
 
 test("room calls need a valid signature", async () => {
@@ -881,7 +898,7 @@ test("room calls need a valid signature", async () => {
   assert.equal((await fetch(`${roomUrl(room)}?after=1`, { headers: readHeaders })).status, 401, "altered after");
   assert.equal((await fetch(roomUrl(room), { headers: readHeaders })).status, 200, "a missing after is 0");
   assert.equal((await fetch(roomUrl(room), { headers: roomHeaders(a, "read", room, "0", { signature: sign(a.key, a.client_id, room, "0") }) })).status, 401, "upload signature on a read");
-  assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
+  assert.deepEqual(roomState(await (await readRoom(a, room)).json()), { actions: [], last: 0 }, "nothing was stored");
 });
 
 test("only server-issued room ids are rooms", async () => {

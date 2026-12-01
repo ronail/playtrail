@@ -9,6 +9,7 @@ interface Env extends PlayEnv, GoogleEnv {
   UPLOAD_LIMIT: RateLimit;
   ROOM_LIMIT: RateLimit;
   POLL_LIMIT: RateLimit;
+  FLAGS?: R2Bucket; // optional public bucket for polling flags (#19)
 }
 
 const MAX = 32 * 1024;
@@ -157,9 +158,27 @@ async function room(req: Request, env: Env, name: string, url: URL, hand?: strin
 
   if (!(await (append ? env.ROOM_LIMIT : env.POLL_LIMIT).limit({ key: client })).success) return reply(429, "slow down");
 
-  if (hand) return shuffle(env.BUCKET, name, client, hand, new TextDecoder().decode(body));
-  if (append) return appendAction(env.BUCKET, name, client, new TextDecoder().decode(body));
-  return readActions(env.BUCKET, name, Number(after), client);
+  const text = new TextDecoder().decode(body);
+  const res = hand
+    ? await shuffle(env.BUCKET, name, client, hand, text)
+    : append
+      ? await appendAction(env.BUCKET, name, client, text)
+      : await readActions(env.BUCKET, name, Number(after), client);
+  if (!env.FLAGS || res.status !== (append ? 201 : 200)) return res;
+
+  // Polling flag: an unguessable public object holding only the room's latest seq. Members learn
+  // its name from a read. Best effort: a failed write never fails the append.
+  const flag = `${toBase64Url(await masterMac(env, `flag\n${name}`))}.json`;
+  const data = (await res.json()) as { seq?: number; seqs?: number[]; last?: number };
+  if (!append) return Response.json({ ...data, flag });
+  try {
+    await env.FLAGS.put(flag, JSON.stringify({ seq: data.seq ?? Math.max(...(data.seqs ?? [0])) }), {
+      httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+    });
+  } catch (err) {
+    console.error("flag write failed", err);
+  }
+  return Response.json(data, { status: 201 });
 }
 
 async function handle(req: Request, env: Env): Promise<Response> {

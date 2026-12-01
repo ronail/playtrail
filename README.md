@@ -205,6 +205,21 @@ const claim = JSON.stringify({ after: 2, id: crypto.randomUUID(), public: { type
 - This is not secrecy from the server or from anyone in `release.to`
   after release.
 
+### Polling flag (optional)
+
+With a public R2 bucket bound as `FLAGS`, each append or shuffle also writes
+`{"seq": <latest>}` to an unguessable object, and a room read returns its name
+as `flag`. Poll `https://<flag domain>/<flag>` cheaply and read the room only
+when `seq` moved; keep a slow fallback read (for example every 20 s), since two
+close appends can leave the flag behind. Without the binding nothing changes.
+Before building on it, try polling every 5 s instead of 2 s.
+
+```toml
+[[r2_buckets]]
+binding = "FLAGS"
+bucket_name = "<public bucket on a custom domain>"
+```
+
 ## Deploy
 
 You need Node 22 or later and a Cloudflare account with R2 enabled. Rooms are stored in

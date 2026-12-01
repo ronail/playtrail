@@ -334,6 +334,16 @@ when it reached the end of the room, otherwise scanned forward from the next seq
 at most 500 per such action (past that, no release: it fails closed). A
 read with no such action costs nothing extra.
 
+### Polling flag
+
+Optional (#19, [ADR-0010](adr/0010-polling-flag.md)). When `FLAGS` is bound, a
+201 append or shuffle puts `{"seq": n}` at
+`base64url(HMAC-SHA256(MASTER_KEY, "flag\n" + room)).json` with
+`Cache-Control: no-store`; a 200 read adds that name as `flag`. A failed put is
+logged and the append still succeeds. The flag bucket holds no action data. Not
+deployed: the public bucket and its custom domain are not set up, and
+R2 write limits per object (about one a second) are unverified.
+
 ### CORS
 
 `X-Signature` and `application/x-ndjson` trigger a preflight. Answer `OPTIONS`
