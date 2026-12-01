@@ -124,8 +124,9 @@ Keep the batch until you get 201 or 200. See the
 
 Turn-based games can use a room as a minimal multiplayer backend. The server
 numbers actions and rejects a stale submit; it does no game validation, so
-clients do. A room needs no setup: it exists from its first append, and its ID is
-a long random string you share by link (`[\w-]{22,64}`; a UUID works). Anyone who
+clients do. Get a room ID from `POST /v1/rooms` (no signature needed) and share it by
+link: a UUIDv4 plus a server MAC, so only IDs the server issued work and none
+can be guessed. The room exists from its first append. Anyone who
 has the ID and a registered key can read and append, so keep it secret. Poll with
 `GET`, for example every 5 s. Rooms are not deleted yet.
 
@@ -136,7 +137,7 @@ body (append) or the `after` value (read, `0` if absent). Continuing the client
 example above:
 
 ```js
-const room = crypto.randomUUID(); // share it with the other players
+const { room } = await (await fetch(`${base}/v1/rooms`, { method: "POST" })).json(); // share it with the other players
 const signRoom = async (op, extra) => {
   const ts = String(Math.floor(Date.now() / 1000));
   const mac = await crypto.subtle.sign("HMAC", hmacKey, enc.encode(`room:${op}\n${room}\n${ts}\n${extra}`));

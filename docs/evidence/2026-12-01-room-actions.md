@@ -63,3 +63,24 @@ ok 46 - junk kids refetch once per cooldown
 # todo 0
 # duration_ms 43593.5075
 ```
+
+## Server-issued room IDs (after review)
+
+```
+ok 27 - room actions are numbered, retries and stale submits are told apart
+ok 30 - room read returns actions oldest first, with by and at set by the server
+ok 31 - bad room bodies are refused, and by and at cannot be set
+ok 32 - room calls need a valid signature
+ok 33 - only server-issued room ids are rooms
+ok 34 - room body size limit
+ok 41 - room appends and reads are rate limited separately
+ok 42 - bad room signatures do not use up a client's allowance
+# tests 46
+# suites 0
+# pass 46
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 43370.36925
+```

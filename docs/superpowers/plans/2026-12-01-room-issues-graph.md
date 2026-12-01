@@ -16,7 +16,7 @@ The work is serial: each issue builds on the previous branch. Never merge, becau
 
 ## Decisions (defaults, stated in each PR)
 
-- **Room access:** the room ID is long and random, shared by link: `[\w-]{22,64}`. Anything shorter gets 404. No member list and no stored per-client state.
+- **Room access:** the server issues room IDs (`POST /v1/rooms`): UUIDv4 + `_` + a 22-character MAC under `MASTER_KEY`, shared by link. Any other ID gets 404. (Changed after review: originally any `[\w-]{22,64}` the client chose.) No member list and no stored per-client state.
 - **Transport:** polling. **Creation:** a room exists from its first append.
 - **Storage:** one SQLite-backed Durable Object per room (`ROOMS`, class `Room`), with a `[[migrations]]` entry using `new_sqlite_classes`.
 - **Auth for every room call (#15: read authentication):**
