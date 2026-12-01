@@ -36,10 +36,27 @@ only weak consistency and low atomicity, and R2 is already in use.
 | Option | Trade-off | Outcome |
 |---|---|---|
 | R2 conditional puts | Weak consistency; a key per seq orders writes; a small race on `after` ahead | Chosen |
-| Durable Object per room | Exact ordering, but one more binding and a migration; Free-plan availability and quotas unverified; not needed | Dropped |
+| Durable Object per room | Exact ordering and atomic multi-action writes, but a second storage product, a migration, and duration billing; more than weak consistency needs | Dropped |
 | D1 | Needs a schema and a global transaction for the counter | Rejected |
 | Member list per room | State to store and manage; the ID in the link is enough for now | Rejected |
 | WebSockets | Push is nicer; polling is simpler | Rejected |
+
+## Cost
+
+Checked against Cloudflare's pricing pages on 2026-12-01, assuming 4 players
+polling every 2 s and one move every 10 s (about 7,600 Worker requests per
+room-hour):
+
+| Per room-hour | R2 (chosen) | Durable Object |
+|---|---|---|
+| Operations | ~9,000 Class B (1 per idle poll, a few per move), 360 Class A | ~7,600 requests, few SQLite rows |
+| Free | 10M Class B, 1M Class A a month: ~1,100 room-hours a month | SQLite-backed only on Free; 100k requests and 13k GB-s a day |
+| Paid | ~$0.005 ($0.36 / M Class B, $4.50 / M Class A) | ~$0.007 ($0.15 / M requests, plus duration: the object never idles between polls) |
+
+Neither sets the ceiling: the Workers Free plan's 100,000 requests a day (about
+13 room-hours) is reached first. A rejected conditional put still bills as
+Class A. Keeping an idle poll to one read is what keeps R2 cheap; the polling
+flag (#19) moves idle polls off the Worker.
 
 ## Consequences
 
