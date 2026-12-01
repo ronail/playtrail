@@ -230,7 +230,13 @@ for append, `POLL_LIMIT` for read.
 | 400 | bad body, or a field other than the three above |
 | 401 / 413 / 429 | as above |
 
-Stored per action: `{seq, by, at, id, public}`. `seq` is 1, 2, 3 …; `by` is
+Optional body fields: `private` (any JSON), `visible_to` (up to 16 IDs),
+`release` `{to: [up to 16 IDs], after: 1..3600}` (needs a non-empty `visible_to`)
+and `claim` (the seq of an earlier action). Bad ones are 400.
+
+Stored per action: `{seq, by, at, at_ms, id, public, private, visible_to, release, claim}`
+(`at_ms` is the same time as `at`, for exact comparisons, and is not returned).
+`seq` is 1, 2, 3 …; `by` is
 `X-Client`; `at` is the server's ISO time. The client cannot set them (a body
 with `by` or `at` is 400). 
 Append algorithm: (1) if `after > 0`, `head` key `after`; missing means `after`
@@ -248,13 +254,41 @@ gap; two submits for one seq are safe (one `put` wins). Readers stop at the
 first gap. The server does no game validation.
 
 **Read**: `GET ...?after=N` (digits, up to 15) returns
-`{"actions": [{seq, by, at, id, public}], "last": <room's last seq>}`, oldest
+`{"actions": [{seq, by, at, id, public, ...}], "last": <room's last seq>}`, oldest
 first, at most 500 with `seq > N`. Clients poll. Read algorithm: `get` key
 `N + 1` alone; while every key in the batch exists, `get` the next batch in
 parallel (2, 4, 8 … capped at 32); stop at the first miss, keeping the prefix.
 `last` is the highest seq returned, or `N` if none. R2 bills a miss as a read, so
 an idle poll costs exactly one Class B read; a poll with k new actions costs
 about k + 1 (plus up to the batch size in misses when the batch overshoots).
+
+**Visibility**: the caller is the verified `X-Client`, never the body or query. An
+action with a non-empty `visible_to` that does not include the caller is still
+returned, with `private` removed and `seq`, `by`, `at`, `id`, `public`,
+`visible_to`, `release` and `claim` kept, so there is no seq gap and others know
+whom to ask. `private` is returned to the caller R when `visible_to` is empty or
+has R, or when all of these hold:
+
+1. R is in `release.to`.
+2. R appended an action with `claim` = that seq.
+3. At least `release.after` s of server time passed since that claim's `at`.
+4. No client in `visible_to` appended anything with `at` in
+   (claim `at`, claim `at` + `after`].
+
+Any one of R's claims may satisfy 2 to 4. Release is permanent: once true, later
+actions by the owner fall outside the window, so it stays true. The window starts
+at the claim's `seq`, not its time, so an owner action in the same millisecond
+still counts. Accepted risk: an
+owner who is slow, or offline for `after` seconds, loses the secret to anyone in
+`release.to` who claims; after release it cannot be taken back. Actions are
+compared by the server's clock only.
+
+Cost on R2: a claim append adds one `head` of the claimed key (it must exist and
+be at most `after`). A read evaluates release only for a hidden action whose
+`release.to` has the caller; that needs the actions after it, taken from the read
+when it reached the end of the room, otherwise scanned forward from the next seq,
+at most 500 per such action (past that, no release: it fails closed). A
+read with no such action costs nothing extra.
 
 ### CORS
 

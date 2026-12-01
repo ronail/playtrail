@@ -27,7 +27,7 @@ const limits = {
   room: Number(process.env.ROOM_LIMIT || 60),
   poll: Number(process.env.POLL_LIMIT || 120),
 };
-let server, a, b;
+let server, a, b, c;
 let ips = 0;
 
 // A low limit can refuse the suite's own requests: wait for the next window.
@@ -152,6 +152,7 @@ before(async () => {
   // Only two registrations are shared, to stay within a deployment's limit.
   a = await register();
   b = await register();
+  c = await register();
 }, { timeout: 150_000 });
 
 after(() => {
@@ -597,7 +598,7 @@ test("bad room bodies are refused, and by and at cannot be set", async () => {
     "client-supplied by": { ...act("y", 0), by: b.client_id },
     "client-supplied at": { ...act("y", 0), at: "2020-01-01T00:00:00Z" },
     "client-supplied seq": { ...act("y", 0), seq: 9 },
-    "unknown field": { ...act("y", 0), visible_to: [] },
+    "unknown field": { ...act("y", 0), extra: 1 },
     "no after": { id: "y", public: 1 },
     "negative after": act("y", -1),
     "fractional after": act("y", 0.5),
@@ -614,6 +615,108 @@ test("bad room bodies are refused, and by and at cannot be set", async () => {
   assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
   assert.equal((await readRoom(a, room, "x")).status, 400, "bad after");
   assert.equal((await append(a, room, act("y", 0, null))).status, 201, "null is any JSON");
+});
+
+// Visibility. a is the owner of a hidden action; b and c are other clients.
+const hidden = (id, after, extra = {}) => ({ ...act(id, after), private: { hand: [1, 2] }, visible_to: [a.client_id], ...extra });
+const seqOf = async (client, room, n) => (await (await readRoom(client, room)).json()).actions.find((x) => x.seq === n);
+
+test("private actions: the owner sees them, others get them stripped without a seq gap", async () => {
+  const room = await newRoom();
+  assert.equal((await append(a, room, hidden("h1", 0, { release: { to: [b.client_id], after: 5 } }))).status, 201);
+  assert.equal((await append(b, room, act("p1", 1, { x: 1 }))).status, 201);
+  const mine = (await (await readRoom(a, room)).json()).actions;
+  assert.deepEqual(mine[0].private, { hand: [1, 2] });
+  assert.deepEqual(mine[0].visible_to, [a.client_id]);
+  const theirs = (await (await readRoom(b, room)).json()).actions;
+  assert.deepEqual(theirs.map((x) => x.seq), [1, 2]);
+  const { at, ...stripped } = theirs[0];
+  assert.deepEqual(stripped, { seq: 1, by: a.client_id, id: "h1", public: { move: "h1" }, visible_to: [a.client_id], release: { to: [b.client_id], after: 5 } });
+  assert.ok(!("private" in theirs[1]) && !("visible_to" in theirs[1]), "a public action");
+  // Empty or absent visible_to is public.
+  assert.deepEqual((await (await append(a, room, { ...act("e1", 2), private: 7, visible_to: [] })).json()), { seq: 3 });
+  assert.equal((await seqOf(b, room, 3)).private, 7);
+  assert.equal((await append(a, room, { ...act("e2", 3), private: null })).status, 201);
+  assert.equal((await seqOf(b, room, 4)).private, null);
+});
+
+test("the caller cannot claim to be someone else for visibility", async () => {
+  const room = await newRoom();
+  await append(a, room, hidden("h1", 0));
+  const res = await retry(() => fetch(`${roomUrl(room)}?after=0&client=${a.client_id}&by=${a.client_id}`, {
+    headers: { ...roomHeaders(b, "read", room, "0"), "x-by": a.client_id },
+  }));
+  assert.ok(!("private" in (await res.json()).actions[0]));
+  const bad = await append(b, room, { ...act("i1", 1), by: a.client_id });
+  assert.equal(bad.status, 400);
+});
+
+test("retry and stale responses never carry private data", async () => {
+  const room = await newRoom();
+  assert.equal((await append(a, room, hidden("r1", 0))).status, 201);
+  const retried = await append(a, room, hidden("r1", 0));
+  assert.deepEqual(await retried.json(), { seq: 1 });
+  const stale = await append(b, room, hidden("r2", 0));
+  assert.deepEqual(await stale.json(), { last: 1 });
+});
+
+test("claim: private is released after the wait, only to release.to, and only if the owner stays quiet", async () => {
+  const room = await newRoom();
+  const release = { to: [b.client_id], after: 1 };
+  await append(a, room, hidden("h1", 0, { release })); // 1
+  assert.equal((await append(b, room, { ...act("c1", 1), claim: 1 })).status, 201); // 2
+  assert.ok(!("private" in (await seqOf(b, room, 1))), "claim before the wait");
+  await sleep(1200);
+  assert.deepEqual((await seqOf(b, room, 1)).private, { hand: [1, 2] }, "claim after the wait");
+  assert.deepEqual((await seqOf(b, room, 1)).private, { hand: [1, 2] }, "and it stays");
+
+  // The owner acts inside the window: false alarm.
+  const room2 = await newRoom();
+  await append(a, room2, hidden("h1", 0, { release }));
+  await append(b, room2, { ...act("c1", 1), claim: 1 });
+  await append(a, room2, act("o1", 2));
+  await sleep(1200);
+  assert.ok(!("private" in (await seqOf(b, room2, 1))), "owner acted");
+  // A later claim, with a quiet owner, works.
+  await append(b, room2, { ...act("c2", 3), claim: 1 });
+  await sleep(1200);
+  assert.ok("private" in (await seqOf(b, room2, 1)), "a later claim");
+
+  // c is not in release.to; it holds no claim either way.
+  const room3 = await newRoom();
+  await append(a, room3, hidden("h1", 0, { release }));
+  await append(c, room3, { ...act("c1", 1), claim: 1 });
+  await sleep(1200);
+  assert.ok(!("private" in (await seqOf(c, room3, 1))), "not in release.to");
+  assert.ok(!("private" in (await seqOf(b, room3, 1))), "no claim");
+});
+
+test("bad visibility fields are refused", async () => {
+  const room = await newRoom();
+  await append(a, room, act("w", 0));
+  const rel = { to: [b.client_id], after: 5 };
+  const cases = {
+    "visible_to not an array": hidden("y", 1, { visible_to: a.client_id }),
+    "visible_to bad id": hidden("y", 1, { visible_to: ["a b"] }),
+    "visible_to non-string": hidden("y", 1, { visible_to: [1] }),
+    "visible_to too long": hidden("y", 1, { visible_to: Array.from({ length: 17 }, (_, i) => `u${i}`) }),
+    "release without visible_to": { ...act("y", 1), release: rel },
+    "release with empty visible_to": { ...act("y", 1), visible_to: [], release: rel },
+    "release not an object": hidden("y", 1, { release: 5 }),
+    "release.to too long": hidden("y", 1, { release: { ...rel, to: Array.from({ length: 17 }, (_, i) => `u${i}`) } }),
+    "release.to bad id": hidden("y", 1, { release: { ...rel, to: ["a b"] } }),
+    "release.after 0": hidden("y", 1, { release: { ...rel, after: 0 } }),
+    "release.after 3601": hidden("y", 1, { release: { ...rel, after: 3601 } }),
+    "release.after fractional": hidden("y", 1, { release: { ...rel, after: 1.5 } }),
+    "release extra field": hidden("y", 1, { release: { ...rel, x: 1 } }),
+    "claim string": { ...act("y", 1), claim: "1" },
+    "claim zero": { ...act("y", 1), claim: 0 },
+    "claim a seq that does not exist": { ...act("y", 1), claim: 2 },
+  };
+  for (const [name, body] of Object.entries(cases)) assert.equal((await append(a, room, body)).status, 400, name);
+  assert.equal((await readRoom(a, room)).status, 200);
+  assert.equal((await (await readRoom(a, room)).json()).last, 1, "nothing was stored");
+  assert.equal((await append(a, room, { ...act("ok", 1), claim: 1 })).status, 201);
 });
 
 test("room calls need a valid signature", async () => {

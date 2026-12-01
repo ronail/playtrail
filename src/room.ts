@@ -1,6 +1,7 @@
 const ID = /^[\w-]{1,64}$/;
 const MAX_BATCH = 32;
 const CAP = 500;
+const ids = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 16 && v.every((x) => typeof x === "string" && ID.test(x));
 
 // Rooms live in R2, one object per action, and need only weak consistency (ADR-0007).
 // The prefix cannot collide with uploads ({client_id}/{batch}.ndjson): client IDs are
@@ -8,7 +9,12 @@ const CAP = 500;
 // Only the Worker calls these, after checking the signature; `by` is the verified caller.
 const key = (room: string, seq: number) => `rooms/${room}/a/${String(seq).padStart(12, "0")}`;
 
-type Action = { seq: number; by: string; id: string; at: string; public: unknown };
+type Release = { to: string[]; after: number };
+// `at_ms` is stored for the release rule and never returned. `visible_to` is stored only when non-empty.
+type Action = {
+  seq: number; by: string; id: string; at: string; at_ms: number; public: unknown;
+  private?: unknown; visible_to?: string[]; release?: Release; claim?: number;
+};
 
 // Consecutive seqs after `after`, up to `cap`. R2 bills a miss too, so start with one read (an idle
 // poll costs one) and double the parallel batch (1, 2, 4 ... 32) while every key hits.
@@ -52,24 +58,63 @@ async function lastBefore(bucket: R2Bucket, room: string, after: number): Promis
   return lastFrom(bucket, room, lo);
 }
 
-export async function readActions(bucket: R2Bucket, room: string, after: number): Promise<Response> {
-  const actions = await scan(bucket, room, after, CAP, true);
-  return Response.json({ actions, last: actions.length ? actions[actions.length - 1].seq : after });
+// Claim and release: `me` is in release.to, and one of its claims on `x.seq` is `after` s old with no
+// action by anyone in visible_to inside that window. Once true it stays true: later actions by the
+// owner are outside the window. `later` is every action after x, so the claim is found in it.
+// `complete`: `later` runs to the end of the room. If not, the window must be seen to end, or no release.
+function released(x: Action, [later, complete]: [Action[], boolean], me: string): boolean {
+  const ms = x.release!.after * 1000;
+  return later.some(
+    (c) =>
+      c.by === me && c.claim === x.seq && Date.now() >= c.at_ms + ms &&
+      (complete || later.some((a) => a.seq > c.seq && a.at_ms > c.at_ms + ms)) &&
+      // After the claim by seq, not by time: an owner action in the same millisecond still counts.
+      !later.some((a) => a.seq > c.seq && a.at_ms <= c.at_ms + ms && x.visible_to!.includes(a.by)),
+  );
+}
+
+// `me` is the verified caller. A hidden action keeps every field but `private`, so seqs have no gaps.
+export async function readActions(bucket: R2Bucket, room: string, after: number, me: string): Promise<Response> {
+  const loaded = await scan(bucket, room, after, CAP, true);
+  // The actions after x: reuse the read when it reaches the end of the room (it stopped on a miss,
+  // not on the cap), otherwise scan on. Only done for a hidden action addressed to `me`, so the common read costs nothing extra.
+  // ponytail: at most 500 more actions are looked at; past that a claim is missed (fails closed: no
+  // release). Page or index by claim if rooms get that long.
+  const later = async (x: Action): Promise<[Action[], boolean]> => {
+    const base = loaded.filter((a) => a.seq > x.seq);
+    if (loaded.length < CAP) return [base, true];
+    const more = await scan(bucket, room, loaded[loaded.length - 1].seq, CAP, true);
+    return [[...base, ...more], more.length < CAP];
+  };
+  const actions = await Promise.all(
+    loaded.map(async (x) => {
+      const { at_ms, private: priv, ...out } = x;
+      const hidden = x.visible_to?.length && !x.visible_to.includes(me);
+      const show = priv !== undefined && (!hidden || (x.release?.to.includes(me) && released(x, await later(x), me)));
+      return show ? { ...out, private: priv } : out;
+    }),
+  );
+  return Response.json({ actions, last: loaded.length ? loaded[loaded.length - 1].seq : after });
 }
 
 // Contract: a retry sends the same body, `after` included, so it meets its own object at the same key.
 export async function appendAction(bucket: R2Bucket, room: string, by: string, text: string): Promise<Response> {
-  let body: { after?: unknown; id?: unknown; public?: unknown };
+  let body: { after?: unknown; id?: unknown; public?: unknown; private?: unknown; visible_to?: any; release?: any; claim?: unknown };
   try {
     body = JSON.parse(text);
   } catch {
     return new Response("bad body", { status: 400 });
   }
   // Unknown fields are refused, so a client can never set `by` or `at`.
-  const { after, id, public: data, ...rest } = body ?? {};
+  const { after, id, public: data, private: priv, visible_to: vt, release, claim, ...rest } = body ?? {};
   if (
     !body || typeof body !== "object" || Array.isArray(body) || Object.keys(rest).length ||
-    !Number.isSafeInteger(after) || (after as number) < 0 || typeof id !== "string" || !ID.test(id) || !("public" in body)
+    !Number.isSafeInteger(after) || (after as number) < 0 || typeof id !== "string" || !ID.test(id) || !("public" in body) ||
+    (vt !== undefined && !ids(vt)) ||
+    (release !== undefined &&
+      (!vt?.length || !release || typeof release !== "object" || Object.keys(release).length !== 2 || !ids(release.to) ||
+        !Number.isSafeInteger(release.after) || release.after < 1 || release.after > 3600)) ||
+    (claim !== undefined && (!Number.isSafeInteger(claim) || (claim as number) < 1))
   )
     return new Response("bad body", { status: 400 });
 
@@ -78,8 +123,15 @@ export async function appendAction(bucket: R2Bucket, room: string, by: string, t
   // ponytail: this check and the put below can race (weak consistency is accepted); a gap is then possible but harmless.
   if (n > 0 && !(await bucket.head(key(room, n)))) return Response.json({ last: await lastBefore(bucket, room, n) }, { status: 409 });
 
+  // A claim names an action that exists, and one before this.
+  if (claim !== undefined && ((claim as number) > n || !(await bucket.head(key(room, claim as number))))) return new Response("bad body", { status: 400 });
+
   const seq = n + 1;
-  const action: Action = { seq, by, id, at: new Date().toISOString(), public: data };
+  const now = new Date();
+  const action: Action = {
+    seq, by, id, at: now.toISOString(), at_ms: now.getTime(), public: data,
+    ...(priv !== undefined && { private: priv }), ...(vt?.length && { visible_to: vt }), ...(release && { release }), ...(claim !== undefined && { claim: claim as number }),
+  };
   const put = await bucket.put(key(room, seq), JSON.stringify(action), { onlyIf: new Headers({ "If-None-Match": "*" }) });
   if (put) return Response.json({ seq }, { status: 201 });
   const taken = await (await bucket.get(key(room, seq)))?.json<Action>();

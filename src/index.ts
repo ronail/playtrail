@@ -156,7 +156,7 @@ async function room(req: Request, env: Env, name: string, url: URL): Promise<Res
   if (!(await (append ? env.ROOM_LIMIT : env.POLL_LIMIT).limit({ key: client })).success) return reply(429, "slow down");
 
   if (append) return appendAction(env.BUCKET, name, client, new TextDecoder().decode(body));
-  return readActions(env.BUCKET, name, Number(after));
+  return readActions(env.BUCKET, name, Number(after), client);
 }
 
 async function handle(req: Request, env: Env): Promise<Response> {
