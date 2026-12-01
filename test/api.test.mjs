@@ -525,10 +525,16 @@ const append = (client, room, body, options = {}) => {
 };
 const readRoom = (client, room, after = 0, options = {}) =>
   retry(() => fetch(`${roomUrl(room)}?after=${after}`, { headers: roomHeaders(client, "read", room, String(after), options) }));
+// Rooms are issued by the server.
+const newRoom = async () => {
+  const res = await fetch(`${base}/v1/rooms`, { method: "POST" });
+  assert.equal(res.status, 201);
+  return (await res.json()).room;
+};
 const act = (id, after, data = { move: id }) => ({ after, id, public: data });
 
 test("room actions are numbered, retries and stale submits are told apart", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   const first = await append(a, room, act("m1", 0));
   assert.equal(first.status, 201);
   assert.deepEqual(await first.json(), { seq: 1 });
@@ -552,14 +558,14 @@ test("room actions are numbered, retries and stale submits are told apart", asyn
 
 // One turn, many takers: exactly one wins, whatever the arrival order.
 test("parallel submits on the same seq: one lands, the rest are stale", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   const results = await Promise.all([1, 2, 3, 4].map((n) => append(n % 2 ? a : b, room, act(`p${n}`, 0))));
   assert.deepEqual(results.map((res) => res.status).sort(), [201, 409, 409, 409]);
 });
 
 // The Worker sets X-By itself; a client cannot speak for someone else.
 test("an X-By header from the client is ignored", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   const text = JSON.stringify(act("s1", 0));
   const res = await retry(() => fetch(roomUrl(room), { method: "POST", headers: { ...roomHeaders(a, "append", room, text), "x-by": b.client_id }, body: text }));
   assert.equal(res.status, 201);
@@ -567,7 +573,7 @@ test("an X-By header from the client is ignored", async () => {
 });
 
 test("room read returns actions oldest first, with by and at set by the server", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   const before = Date.now() - 1000;
   await append(a, room, act("x1", 0, { n: 1 }));
   await append(b, room, act("x2", 1, [2, "two", null]));
@@ -583,11 +589,11 @@ test("room read returns actions oldest first, with by and at set by the server",
   for (const { at } of actions) assert.ok(Date.parse(at) >= before && Date.parse(at) <= Date.now() + 1000, at);
   assert.deepEqual((await (await readRoom(a, room, 1)).json()).actions.map((x) => x.seq), [2]);
   assert.deepEqual(await (await readRoom(a, room, 2)).json(), { actions: [], last: 2 });
-  assert.deepEqual(await (await readRoom(a, randomUUID())).json(), { actions: [], last: 0 }, "an empty room");
+  assert.deepEqual(await (await readRoom(a, await newRoom())).json(), { actions: [], last: 0 }, "an empty room");
 });
 
 test("bad room bodies are refused, and by and at cannot be set", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   const cases = {
     "client-supplied by": { ...act("y", 0), by: b.client_id },
     "client-supplied at": { ...act("y", 0), at: "2020-01-01T00:00:00Z" },
@@ -714,7 +720,7 @@ test("bad visibility fields are refused", async () => {
 });
 
 test("room calls need a valid signature", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   const text = JSON.stringify(act("s1", 0));
   const send = (headers, body = text) => fetch(roomUrl(room), { method: "POST", headers, body });
   const good = roomHeaders(a, "append", room, text);
@@ -728,7 +734,7 @@ test("room calls need a valid signature", async () => {
     "old timestamp": roomHeaders(a, "append", room, text, { ts: now() - 301 }),
     "future timestamp": roomHeaders(a, "append", room, text, { ts: now() + 302 }),
     "timestamp not a number": { ...good, "x-timestamp": "abc" },
-    "signed for another room": roomHeaders(a, "append", randomUUID(), text),
+    "signed for another room": roomHeaders(a, "append", await newRoom(), text),
     "signed for a read": roomHeaders(a, "read", room, text),
     "signed for another timestamp": { ...good, "x-timestamp": String(now() - 1) },
     "upload signature": { ...roomHeaders(a, "append", room, text, { signature: sign(a.key, a.client_id, room, text) }) },
@@ -746,19 +752,26 @@ test("room calls need a valid signature", async () => {
   assert.deepEqual(await (await readRoom(a, room)).json(), { actions: [], last: 0 }, "nothing was stored");
 });
 
-test("room ids must be 22 to 64 word characters", async () => {
-  for (const room of ["a".repeat(21), "a".repeat(65), "a".repeat(21) + "%2F", "a.b" + "c".repeat(22)]) {
-    const res = await fetch(roomUrl(room), { method: "POST", body: "{}" });
-    assert.equal(res.status, 404, room);
+test("only server-issued room ids are rooms", async () => {
+  const room = await newRoom();
+  assert.match(room, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}_[\w-]{22}$/);
+  assert.notEqual(await newRoom(), room);
+  const uuid = room.slice(0, 36), mac = room.slice(37);
+  const forged = [`${randomUUID()}_${mac}`, `${uuid}_${"A".repeat(22)}`, `${uuid}_${mac.slice(0, 21)}`, "a".repeat(22), uuid];
+  for (const name of forged) {
+    const res = await readRoom(a, name);
+    assert.equal(res.status, 404, name);
     assertCors(res);
   }
-  assert.equal((await readRoom(a, "a".repeat(22))).status, 200);
-  assert.equal((await readRoom(a, "a".repeat(64))).status, 200);
-  assert.equal((await fetch(roomUrl("a".repeat(22)), { method: "PUT" })).status, 404);
+  assert.equal((await readRoom(a, room)).status, 200);
+  assert.equal((await fetch(roomUrl(room), { method: "PUT" })).status, 404);
+  const issued = await fetch(`${base}/v1/rooms`, { method: "POST" });
+  assert.equal(issued.headers.get("cache-control"), "no-store");
+  assertCors(issued);
 });
 
 test("room body size limit", async () => {
-  const room = randomUUID();
+  const room = await newRoom();
   const fits = JSON.stringify(act("big", 0, "x".repeat(32768 - 40)));
   assert.ok(fits.length <= 32768);
   assert.equal((await append(a, room, fits)).status, 201);
@@ -828,21 +841,21 @@ test("register is rate limited for google sign-in too", { skip: !!remote }, asyn
 test("room appends and reads are rate limited separately", { skip: !!remote }, async () => {
   const client = await register();
   // A new room each time, so every request that is allowed is a 201.
-  await assertLimit(limits.room, 201, () => {
-    const room = randomUUID();
+  await assertLimit(limits.room, 201, async () => {
+    const room = await newRoom();
     const body = JSON.stringify(act("r", 0));
     return fetch(roomUrl(room), { method: "POST", headers: roomHeaders(client, "append", room, body), body });
   });
   // The refused append did not touch the poll allowance.
-  await assertLimit(limits.poll, 200, () => {
-    const room = randomUUID();
+  await assertLimit(limits.poll, 200, async () => {
+    const room = await newRoom();
     return fetch(roomUrl(room), { headers: roomHeaders(client, "read", room, "0") });
   });
 });
 
 test("bad room signatures do not use up a client's allowance", { skip: !!remote }, async () => {
   const client = await register();
-  const room = randomUUID();
+  const room = await newRoom();
   const bad = { ...roomHeaders(client, "append", room, "{}", { signature: Buffer.alloc(32).toString("base64") }) };
   for (let i = 0; i < limits.room + 2; i++)
     assert.equal((await fetch(roomUrl(room), { method: "POST", headers: bad, body: "{}" })).status, 401);
