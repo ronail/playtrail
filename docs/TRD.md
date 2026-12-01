@@ -287,7 +287,7 @@ Cost on R2: a claim append adds one `head` of the claimed key (it must exist and
 be at most `after`). A read evaluates release only for a hidden action whose
 `release.to` has the caller; that needs the actions after it, taken from the read
 when it reached the end of the room, otherwise scanned forward from the next seq,
-at most 500 per such action (a claim or owner action beyond that is missed). A
+at most 500 per such action (past that, no release: it fails closed). A
 read with no such action costs nothing extra.
 
 ### CORS

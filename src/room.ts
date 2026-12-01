@@ -61,11 +61,13 @@ async function lastBefore(bucket: R2Bucket, room: string, after: number): Promis
 // Claim and release: `me` is in release.to, and one of its claims on `x.seq` is `after` s old with no
 // action by anyone in visible_to inside that window. Once true it stays true: later actions by the
 // owner are outside the window. `later` is every action after x, so the claim is found in it.
-function released(x: Action, later: Action[], me: string): boolean {
+// `complete`: `later` runs to the end of the room. If not, the window must be seen to end, or no release.
+function released(x: Action, [later, complete]: [Action[], boolean], me: string): boolean {
   const ms = x.release!.after * 1000;
   return later.some(
     (c) =>
       c.by === me && c.claim === x.seq && Date.now() >= c.at_ms + ms &&
+      (complete || later.some((a) => a.seq > c.seq && a.at_ms > c.at_ms + ms)) &&
       // After the claim by seq, not by time: an owner action in the same millisecond still counts.
       !later.some((a) => a.seq > c.seq && a.at_ms <= c.at_ms + ms && x.visible_to!.includes(a.by)),
   );
@@ -76,11 +78,13 @@ export async function readActions(bucket: R2Bucket, room: string, after: number,
   const loaded = await scan(bucket, room, after, CAP, true);
   // The actions after x: reuse the read when it reaches the end of the room (it stopped on a miss,
   // not on the cap), otherwise scan on. Only done for a hidden action addressed to `me`, so the common read costs nothing extra.
-  // ponytail: at most 500 actions are looked at past x, so a claim or an owner action further out is missed; page or index by claim if rooms get that long.
-  const later = async (x: Action) => {
+  // ponytail: at most 500 more actions are looked at; past that a claim is missed (fails closed: no
+  // release). Page or index by claim if rooms get that long.
+  const later = async (x: Action): Promise<[Action[], boolean]> => {
     const base = loaded.filter((a) => a.seq > x.seq);
-    if (loaded.length < CAP) return base;
-    return [...base, ...(await scan(bucket, room, loaded[loaded.length - 1].seq, CAP, true))];
+    if (loaded.length < CAP) return [base, true];
+    const more = await scan(bucket, room, loaded[loaded.length - 1].seq, CAP, true);
+    return [[...base, ...more], more.length < CAP];
   };
   const actions = await Promise.all(
     loaded.map(async (x) => {

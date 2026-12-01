@@ -25,6 +25,6 @@ that player disappears (issue #15).
 - A slow owner can lose the secret to someone in `release.to`. Accepted.
 - Rooms are R2 objects (ADR-0007), so there is no schema to upgrade. A read
   evaluates release only for hidden actions addressed to the caller, scanning at
-  most 500 actions past each. A claim or owner action further out is missed.
+  most 500 actions past each. Past that, no release (fails closed): the window must be seen to end.
 - A claim's window starts at the claim's `seq`, not its time, so an owner action
   in the same millisecond still counts.
