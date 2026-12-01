@@ -128,7 +128,7 @@ clients do. Get a room ID from `POST /v1/rooms` (no signature needed) and share 
 link: a UUIDv4 plus a server MAC, so only IDs the server issued work and none
 can be guessed. The room exists from its first append. Anyone who
 has the ID and a registered key can read and append, so keep it secret. Poll with
-`GET`, for example every 5 s. Rooms are not deleted yet.
+`GET`, for example every 5 s. Rooms are not deleted yet. A retry must send the same body (same `after` and `id`); consistency is weak, so after a failure fetch and re-submit.
 
 Every room request carries `X-Client` (your `client_id`), `X-Timestamp` (Unix
 seconds, within 300 s) and `X-Signature`, base64 HMAC-SHA256 with the decoded key
@@ -182,8 +182,8 @@ const claim = JSON.stringify({ after: 2, id: crypto.randomUUID(), public: { type
 
 ## Deploy
 
-You need Node 22 or later and a Cloudflare account with R2 enabled. Rooms use
-Durable Objects, created by the first deploy.
+You need Node 22 or later and a Cloudflare account with R2 enabled. Rooms are stored in
+the same bucket.
 
 ```sh
 npm install

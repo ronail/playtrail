@@ -8,7 +8,7 @@ Security decisions are recorded in [adr/](adr/).
 ## Architecture
 
 One Cloudflare Worker (TypeScript, no dependencies in v1), one R2 bucket and, for
-rooms, one SQLite-backed Durable Object per room ([src/room.ts](../src/room.ts)).
+rooms, one R2 object per action ([src/room.ts](../src/room.ts)).
 No other database and no scheduled jobs. An R2 lifecycle rule handles retention
 of logs; rooms are not expired yet.
 
@@ -51,14 +51,6 @@ simple = { limit = 60, period = 60 }
 name = "POLL_LIMIT"
 namespace_id = "1004"
 simple = { limit = 120, period = 60 }
-
-[[durable_objects.bindings]]
-name = "ROOMS"
-class_name = "Room"
-
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["Room"]
 ```
 
 The four `limit` values above are defaults. Rate limit bindings are deploy-time
@@ -204,8 +196,12 @@ one: `crypto.randomUUID()`, `_`, then the first 22 base64url characters of
 `HMAC-SHA256(MASTER_KEY, "room\n" + uuid)` (`Cache-Control: no-store`, no
 signature, no limit: it costs one HMAC and stores nothing). Shared by link:
 there is no member list, and no state per client.
-A room exists from its first append. One Durable Object (named by the room ID)
-serves each room and stores the actions in SQLite.
+A room exists from its first append.
+
+Storage: `rooms/{room}/a/{seq, zero-padded to 12 digits}` in `BUCKET`, a JSON
+`{seq, by, id, at, public}`. The prefix cannot collide with uploads
+(`{client_id}/{batch}.ndjson`): client IDs are UUIDs or 43-character base64url
+strings, never `rooms`, and no one holds a key for any other ID.
 
 | Header | Value |
 |---|---|
@@ -229,7 +225,7 @@ for append, `POLL_LIMIT` for read.
 | Response | Meaning |
 |---|---|
 | 201 `{"seq"}` | appended |
-| 200 `{"seq"}` | this client already landed this `id` (a retry), checked before `after` |
+| 200 `{"seq"}` | the object at `after + 1` is this client's own with this `id`: a retry |
 | 409 `{"last"}` | `after` is not the room's last seq: fetch, then submit again |
 | 400 | bad body, or a field other than the three above |
 | 401 / 413 / 429 | as above |
@@ -242,13 +238,29 @@ Stored per action: `{seq, by, at, at_ms, id, public, private, visible_to, releas
 (`at_ms` is the same time as `at`, for exact comparisons, and is not returned).
 `seq` is 1, 2, 3 …; `by` is
 `X-Client`; `at` is the server's ISO time. The client cannot set them (a body
-with `by` or `at` is 400). `(by, id)` is unique. The Durable Object handles one
-request at a time and reads the last seq and inserts without an `await` between,
-so two submits cannot take the same seq.
+with `by` or `at` is 400). 
+Append algorithm: (1) if `after > 0`, `head` key `after`; missing means `after`
+is ahead of the room: 409 (`last` by binary search, then forward probing).
+(2) `put` key `after + 1` with `If-None-Match: *`: stored, 201. (3) Otherwise
+`get` it: same `by` and `id` is a retry, 200 `{seq}`; anything else is 409 with
+`last` found by probing forward from there. Contract: **a retry sends the same
+body, `after` included**, so it meets its own object at the same key. (The
+Durable Object version also answered 200 for a retry with a newer `after`.)
+Cost: 1 Class B (head) + 1 Class A (put) per append, plus 1 get when it loses.
+
+Accepted races (weak consistency): the `head` check and the `put` are not
+atomic, so a client with an `after` just ahead of a concurrent writer can leave a
+gap; two submits for one seq are safe (one `put` wins). Readers stop at the
+first gap. The server does no game validation.
 
 **Read**: `GET ...?after=N` (digits, up to 15) returns
 `{"actions": [{seq, by, at, id, public, ...}], "last": <room's last seq>}`, oldest
-first, at most 500 with `seq > N`. Clients poll.
+first, at most 500 with `seq > N`. Clients poll. Read algorithm: `get` key
+`N + 1` alone; while every key in the batch exists, `get` the next batch in
+parallel (2, 4, 8 … capped at 32); stop at the first miss, keeping the prefix.
+`last` is the highest seq returned, or `N` if none. R2 bills a miss as a read, so
+an idle poll costs exactly one Class B read; a poll with k new actions costs
+about k + 1 (plus up to the batch size in misses when the batch overshoots).
 
 **Visibility**: the caller is the verified `X-Client`, never the body or query. An
 action with a non-empty `visible_to` that does not include the caller is still
@@ -264,10 +276,19 @@ has R, or when all of these hold:
    (claim `at`, claim `at` + `after`].
 
 Any one of R's claims may satisfy 2 to 4. Release is permanent: once true, later
-actions by the owner fall outside the window, so it stays true. Accepted risk: an
+actions by the owner fall outside the window, so it stays true. The window starts
+at the claim's `seq`, not its time, so an owner action in the same millisecond
+still counts. Accepted risk: an
 owner who is slow, or offline for `after` seconds, loses the secret to anyone in
 `release.to` who claims; after release it cannot be taken back. Actions are
 compared by the server's clock only.
+
+Cost on R2: a claim append adds one `head` of the claimed key (it must exist and
+be at most `after`). A read evaluates release only for a hidden action whose
+`release.to` has the caller; that needs the actions after it, taken from the read
+when it reached the end of the room, otherwise scanned forward from the next seq,
+at most 500 per such action (a claim or owner action beyond that is missed). A
+read with no such action costs nothing extra.
 
 ### CORS
 
@@ -431,9 +452,9 @@ Checked 2026-11-24; recheck [Workers](https://developers.cloudflare.com/workers/
 and [R2](https://developers.cloudflare.com/r2/pricing/) pricing.
 
 - Workers Free: 100k requests/day, 10 ms CPU.
-- Durable Objects on the Free plan need SQLite-backed classes (`new_sqlite_classes`).
-  Free-plan limits and pricing for rooms have not been checked; see
-  [ADR-0007](adr/0007-rooms-on-durable-objects.md).
+- Rooms use R2 only; see [ADR-0007](adr/0007-rooms-on-r2.md). Each append is one
+  Class A (put) and one Class B (head); each read costs one Class B per action
+  plus one miss.
 - R2 free monthly: 10 GB, 1M Class A (writes and lists), 10M Class B, free egress.
 - 1,000 batches a day is about 30k writes a month and at most about 450 MB
   stored, so $0. Readers' list calls also count as Class A.
@@ -489,8 +510,7 @@ registration and uploads work, and signing in again gives the same `client_id`.
 
 Still to verify:
 
-- Rooms on a deployment: the Durable Object migration, the two new rate limits,
-  and the Durable Objects free-plan quotas. Rooms are tested only locally.
+- Rooms on a deployment: the two new rate limits and the R2 operation counts. Rooms are tested only locally.
 - An overridden rate limit on a deployment. Overrides are tested only locally and
   with `wrangler deploy --dry-run`. Cloudflare documents no minimum or maximum
   for `limit`.

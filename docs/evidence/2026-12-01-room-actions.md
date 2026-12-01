@@ -84,3 +84,13 @@ ok 42 - bad room signatures do not use up a client's allowance
 # todo 0
 # duration_ms 43370.36925
 ```
+
+## Rooms moved from a Durable Object to R2
+
+`test/api.test.mjs` is unchanged (run on port 18787 because 8787 was in use); `npm run check` passes.
+
+```
+# tests 46
+# pass 46
+# fail 0
+```
